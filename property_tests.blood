@@ -1,0 +1,329 @@
+/// Property tests (`std.Tape`), parser/writer/zero-alloc-scanner equivalence invariants,
+/// and adversarial zero-trap fuzz tests for `har_archive`.
+namespace har_archive
+
+priv fn rand_safe_text(mut t: std.Tape, max_len: u64) -> str fails { std.Malformed } {
+    let n: u64 = t.uint_span(1u64, max_len)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        match t.pick(14u64) {
+            0u64 => out.push_byte(34u8),
+            1u64 => out.push_byte(92u8),
+            2u64 => out.push_byte(47u8),
+            3u64 => out.push_byte(32u8),
+            4u64 => push_utf8_scalar(mut out, 0x00E9u32),
+            5u64 => push_utf8_scalar(mut out, 0x20ACu32),
+            6u64 => push_utf8_scalar(mut out, 0x1F680u32),
+            _ => out.push_byte((97u64 + t.pick(26u64)).to_u8()),
+        }
+        i += 1u64
+    }
+    out.to_str()?
+}
+
+priv fn rand_quarter_ms(mut t: std.Tape, max_quarters: u64) -> f64 {
+    let q: u64 = t.uint_span(0u64, max_quarters)
+    q.to_f64() * 0.25
+}
+
+priv fn rand_opt_timing(mut t: std.Tape, max_quarters: u64) -> Option<f64> {
+    match t.pick(4u64) {
+        0u64 => .None,
+        1u64 => .Some(-1.0),
+        _ => .Some(rand_quarter_ms(mut t, max_quarters)),
+    }
+}
+
+priv fn build_random_har(mut t: std.Tape) -> Har fails { std.Malformed } {
+    let ver: HarVersion = if t.bool() { .V1_2 } else { .V1_3 }
+    let har: Har = Har.with_version(ver, Creator.new("PropCapture", "1.2.3"))
+    if t.bool() {
+        har.log.browser = .Some(Creator.new("PropBrowser", "99.0"))
+    }
+    if t.bool() {
+        har.log.comment = .Some(rand_safe_text(mut t, 16u64)?)
+    }
+
+    let npages: u64 = t.uint_span(1u64, 3u64)
+    let pages: Vec<Page> = []
+    let pi: u64 = 0u64
+    while pi < npages {
+        let pid: str = "page_$pi"
+        let pt: PageTimings = PageTimings.new(
+            rand_opt_timing(mut t, 2000u64),
+            rand_opt_timing(mut t, 4000u64),
+        )
+        pages.push(Page.new(pid, "Page $pi", "2026-04-16T12:00:0${pi}Z", move pt))
+        pi += 1u64
+    }
+    har.log.pages = .Some(move pages)
+
+    let methods: [str; 4] = ["GET", "POST", "PUT", "DELETE"]
+    let hosts: [str; 4] = [
+        "app.example.test",
+        "api.example.test",
+        "cdn.example.test",
+        "auth.example.test",
+    ]
+    let statuses: [i64; 6] = [200i64, 201i64, 204i64, 304i64, 404i64, 502i64]
+
+    let nentries: u64 = t.uint_span(1u64, 8u64)
+    let ei: u64 = 0u64
+    while ei < nentries {
+        let m: str = methods[t.pick(4u64)]
+        let host: str = hosts[t.pick(4u64)]
+        let req: Request = Request.new(m, "https://$host/v1/resource/$ei", "HTTP/2.0")
+        let nh: u64 = t.uint_span(1u64, 4u64)
+        let hi: u64 = 0u64
+        while hi < nh {
+            req.headers.push(Header.new("X-Req-$hi", rand_safe_text(mut t, 12u64)?))
+            hi += 1u64
+        }
+        if t.bool() {
+            req.query_string.push(QueryString.new("k$ei", rand_safe_text(mut t, 10u64)?))
+        }
+        if t.bool() {
+            let ck: Cookie = Cookie.new("c$ei", "v$ei")
+            ck.http_only = .Some(t.bool())
+            ck.secure = .Some(t.bool())
+            req.cookies.push(move ck)
+        }
+        if m == "POST" || m == "PUT" {
+            req.post_data = .Some(PostData.with_text("application/json", "{\"i\":$ei}"))
+            req.body_size = 8i64
+        } else {
+            req.body_size = 0i64
+        }
+        req.headers_size = (64u64 + t.pick(200u64)).to_i64()
+
+        let st: i64 = statuses[t.pick(6u64)]
+        let body_text: Option<str> = if st == 204i64 || st == 304i64 {
+            .None
+        } else {
+            .Some(rand_safe_text(mut t, 24u64)?)
+        }
+        let body_sz: i64 = match body_text {
+            .Some(tx) => {
+                let b: [u8] = tx
+                b.len().to_i64()
+            },
+            .None => 0i64,
+        }
+        let ct: Content = Content.new(body_sz, .Some("application/json"), move body_text)
+        let res: Response = Response.new(st, "Status", "HTTP/2.0", move ct)
+        res.headers.push(Header.new("Content-Type", "application/json"))
+        res.headers_size = (80u64 + t.pick(200u64)).to_i64()
+        res.body_size = body_sz
+
+        let ca: Cache = Cache.empty()
+        if t.bool() {
+            ca.before_request = .Some(CacheState.new("2026-04-16T11:59:00Z", "\"e$ei\"", ei.to_i64()))
+        }
+
+        let send_ms: f64 = rand_quarter_ms(mut t, 20u64)
+        let wait_ms: f64 = rand_quarter_ms(mut t, 400u64)
+        let recv_ms: f64 = rand_quarter_ms(mut t, 80u64)
+        let tm: Timings = Timings {
+            blocked: rand_opt_timing(mut t, 16u64),
+            dns: rand_opt_timing(mut t, 40u64),
+            connect: rand_opt_timing(mut t, 80u64),
+            send: send_ms,
+            wait: wait_ms,
+            receive: recv_ms,
+            ssl: rand_opt_timing(mut t, 40u64),
+            comment: .None,
+        }
+        let total_ms: f64 = tm.total_active_ms()
+        let p_idx: u64 = t.pick(npages)
+
+        har.log.entries.push(Entry {
+            pageref: .Some("page_$p_idx"),
+            started_date_time: "2026-04-16T12:00:1${ei}Z",
+            time: total_ms,
+            request: move req,
+            response: move res,
+            cache: move ca,
+            timings: move tm,
+            server_ip_address: .Some("198.51.100.1"),
+            connection: .Some("100$ei"),
+            comment: .None,
+        })
+        ei += 1u64
+    }
+
+    har
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prop_zero_alloc_scan(raw: [u8]) -> HarSummary fails { HarError } {
+    scan_har_summary(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prop_zero_alloc_fold(raw: [u8]) -> u64 fails { HarError } {
+    fold_har_stream(raw)?
+}
+
+test "property_random_har_round_trip_validate_waterfall_and_zero_alloc" {
+    let seed: u64 = 1u64
+    while seed <= 25u64 {
+        let t: std.Tape = std.tape.fresh(seed * 7919u64)
+        let har: Har = build_random_har(mut t)?
+
+        let vrep: ValidationReport = validate_har(har)
+        assert vrep.passed()
+
+        let compact: str = to_json(har)
+        let pretty: str = to_json_pretty(har)
+        let p_compact: Har = parse_str(compact)?
+        let p_pretty: Har = parse_str(pretty)?
+        assert p_compact == har
+        assert p_pretty == har
+
+        let raw_c: [u8] = compact
+        let raw_p: [u8] = pretty
+        let s_c: HarSummary = prop_zero_alloc_scan(raw_c)?
+        let s_p: HarSummary = prop_zero_alloc_scan(raw_p)?
+        assert s_c == s_p
+        assert s_c.digest == digest_har(har)
+        assert prop_zero_alloc_fold(raw_c)? == s_c.digest
+        assert prop_zero_alloc_fold(raw_p)? == s_c.digest
+        assert s_c.entry_count == har.log.entries.len()
+
+        let wf: WaterfallReport = analyze_waterfall(har)
+        assert wf.total_requests == s_c.entry_count
+        assert wf.total_request_bytes == s_c.total_request_bytes
+        assert wf.total_response_bytes == s_c.total_response_bytes
+        assert wf.total_content_bytes == s_c.total_content_bytes
+        assert wf.status.s2xx == s_c.status_2xx
+        assert wf.status.s3xx == s_c.status_3xx
+        assert wf.status.s4xx == s_c.status_4xx
+        assert wf.status.s5xx == s_c.status_5xx
+
+        seed += 1u64
+    }
+}
+
+test "property_seeded_tape_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let har: Har = build_random_har(mut t)?
+    let compact: str = to_json(har)
+    let reparsed: Har = parse_str(compact)?
+    assert reparsed == har
+    assert validate_har(reparsed).passed()
+    assert prop_zero_alloc_fold(compact)? == digest_har(har)
+}
+
+test "property_waterfall_latency_percentile_monotonicity" {
+    let seed: u64 = 1u64
+    while seed <= 20u64 {
+        let t: std.Tape = std.tape.fresh(seed * 13337u64)
+        let har: Har = build_random_har(mut t)?
+        let wf: WaterfallReport = analyze_waterfall(har)
+        assert wf.latency.min_ms <= wf.latency.p50_ms
+        assert wf.latency.p50_ms <= wf.latency.p90_ms
+        assert wf.latency.p90_ms <= wf.latency.p95_ms
+        assert wf.latency.p95_ms <= wf.latency.p99_ms
+        assert wf.latency.p99_ms <= wf.latency.max_ms
+        assert wf.latency.min_ms <= wf.latency.mean_ms
+        assert wf.latency.mean_ms <= wf.latency.max_ms
+        seed += 1u64
+    }
+}
+
+test "property_domain_totals_sum_to_waterfall_totals" {
+    let seed: u64 = 1u64
+    while seed <= 20u64 {
+        let t: std.Tape = std.tape.fresh(seed * 20261u64)
+        let har: Har = build_random_har(mut t)?
+        let wf: WaterfallReport = analyze_waterfall(har)
+        let sum_req: u64 = 0u64
+        let sum_res_bytes: i64 = 0i64
+        let sum_ct_bytes: i64 = 0i64
+        let sum_errs: u64 = 0u64
+        let i: u64 = 0u64
+        while i < wf.domains.len() {
+            let .Some(d) = wf.domains.get_view(i) else { break }
+            sum_req += d.request_count
+            sum_res_bytes += d.total_response_bytes
+            sum_ct_bytes += d.total_content_bytes
+            sum_errs += d.error_count
+            i += 1u64
+        }
+        assert sum_req == wf.total_requests
+        assert sum_res_bytes == wf.total_response_bytes
+        assert sum_ct_bytes == wf.total_content_bytes
+        assert sum_errs == wf.status.s4xx + wf.status.s5xx
+        seed += 1u64
+    }
+}
+
+test "property_fuzz_zero_traps_on_arbitrary_and_mutated_har_json" {
+    let alphabet: [u8; 24] = [
+        123u8, 125u8, 91u8, 93u8, 34u8, 58u8, 44u8, 92u8,
+        117u8, 110u8, 116u8, 102u8, 45u8, 48u8, 49u8, 46u8,
+        101u8, 32u8, 10u8, 13u8, 9u8, 0u8, 0xC3u8, 0xFFu8,
+    ]
+    let total_runs: u64 = 0u64
+    let seed: u64 = 1u64
+    while seed <= 90u64 {
+        let t: std.Tape = std.tape.fresh(seed * 104729u64)
+        let n: u64 = t.uint_span(0u64, 140u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 80u64)
+        if t.bool() {
+            buf.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"f\",\"version\":\"1\"},\"entries\":[")
+        }
+        let i: u64 = 0u64
+        while i < n {
+            if t.pick(5u64) == 0u64 {
+                buf.push_byte(t.uint_span(0u64, 255u64).to_u8())
+            } else {
+                buf.push_byte(alphabet[t.pick(24u64)])
+            }
+            i += 1u64
+        }
+        if t.bool() {
+            buf.push_str("]}}")
+        }
+        let raw: [u8] = buf.view_of()
+
+        let ok1: bool = match try parse_bytes(raw) {
+            .Ok(_) => true,
+            .Err(_) => true,
+        }
+        assert ok1
+
+        let ok2: bool = match try scan_har_summary(raw) {
+            .Ok(_) => true,
+            .Err(_) => true,
+        }
+        assert ok2
+
+        let ok3: bool = match try fold_har_stream(raw) {
+            .Ok(_) => true,
+            .Err(_) => true,
+        }
+        assert ok3
+
+        total_runs += 1u64
+        seed += 1u64
+    }
+    assert total_runs == 90u64
+}
+
+test "property_slowest_entries_descending_order" {
+    let seed: u64 = 1u64
+    while seed <= 15u64 {
+        let t: std.Tape = std.tape.fresh(seed * 31337u64)
+        let har: Har = build_random_har(mut t)?
+        let top: Vec<u64> = slowest_entries(har, har.log.entries.len())
+        assert top.len() == har.log.entries.len()
+        let i: u64 = 1u64
+        while i < top.len() {
+            assert har.log.entries[top[i - 1u64]].time >= har.log.entries[top[i]].time
+            i += 1u64
+        }
+        seed += 1u64
+    }
+}

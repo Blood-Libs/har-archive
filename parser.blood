@@ -1,0 +1,1161 @@
+/// Direct single-pass streaming JSON parser for W3C HTTP Archive (HAR v1.2 & v1.3).
+///
+/// Materializes typed HAR structs directly from UTF-8 `[u8]` via [[JsonCursor]] without
+/// constructing any intermediate `JsonValue` DOM tree. Key-order independent across all
+/// objects; unknown vendor extensions (e.g. DevTools `_initiator`, `_priority`,
+/// `_resourceType`) are strictly JSON-validated and skipped.
+namespace har_archive
+
+priv fn parse_creator(mut cur: JsonCursor, data: [u8], field_prefix: str) -> Creator fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let name: str = ""
+    let version: str = ""
+    let comment: Option<str> = .None
+    let has_name: bool = false
+    let has_version: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "name") {
+            name = read_string(mut cur, data)?
+            has_name = true
+        } else if span_eq_ascii(data, k, "version") {
+            version = read_string(mut cur, data)?
+            has_version = true
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_name {
+        fail HarError.MissingRequiredField { field: "$field_prefix.name", offset: opos }
+    }
+    if !has_version {
+        fail HarError.MissingRequiredField { field: "$field_prefix.version", offset: opos }
+    }
+    Creator { name, version, comment }
+}
+
+priv fn parse_page_timings(mut cur: JsonCursor, data: [u8]) -> PageTimings fails { HarError } {
+    enter_object(mut cur, data)?
+    let on_content_load: Option<f64> = .Some(-1.0)
+    let on_load: Option<f64> = .Some(-1.0)
+    let comment: Option<str> = .None
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "onContentLoad") {
+            if try_consume_null(mut cur, data)? {
+                on_content_load = .None
+            } else {
+                on_content_load = .Some(read_f64(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "onLoad") {
+            if try_consume_null(mut cur, data)? {
+                on_load = .None
+            } else {
+                on_load = .Some(read_f64(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    PageTimings { on_content_load, on_load, comment }
+}
+
+priv fn parse_page(mut cur: JsonCursor, data: [u8]) -> Page fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let started_date_time: str = ""
+    let id: str = ""
+    let title: str = ""
+    let page_timings: PageTimings = PageTimings.default()
+    let comment: Option<str> = .None
+    let has_started: bool = false
+    let has_id: bool = false
+    let has_title: bool = false
+    let has_timings: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "startedDateTime") {
+            started_date_time = read_string(mut cur, data)?
+            has_started = true
+        } else if span_eq_ascii(data, k, "id") {
+            id = read_string(mut cur, data)?
+            has_id = true
+        } else if span_eq_ascii(data, k, "title") {
+            title = read_string(mut cur, data)?
+            has_title = true
+        } else if span_eq_ascii(data, k, "pageTimings") {
+            page_timings = parse_page_timings(mut cur, data)?
+            has_timings = true
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_started {
+        fail HarError.MissingRequiredField { field: "page.startedDateTime", offset: opos }
+    }
+    if !has_id {
+        fail HarError.MissingRequiredField { field: "page.id", offset: opos }
+    }
+    if !has_title {
+        fail HarError.MissingRequiredField { field: "page.title", offset: opos }
+    }
+    if !has_timings {
+        fail HarError.MissingRequiredField { field: "page.pageTimings", offset: opos }
+    }
+    Page { started_date_time, id, title, page_timings, comment }
+}
+
+priv fn parse_pages_array(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Vec<Page> fails { HarError } {
+    enter_array(mut cur, data)?
+    let out: Vec<Page> = []
+    let first: bool = true
+    while array_next(mut cur, data, first)? {
+        first = false
+        if out.len() >= limits.max_pages {
+            fail HarError.ArrayLimitExceeded { max_items: limits.max_pages, offset: cur.pos }
+        }
+        out.push(parse_page(mut cur, data)?)
+    }
+    out
+}
+
+priv fn parse_header(mut cur: JsonCursor, data: [u8]) -> Header fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let name: str = ""
+    let value: str = ""
+    let comment: Option<str> = .None
+    let has_name: bool = false
+    let has_value: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "name") {
+            name = read_string(mut cur, data)?
+            has_name = true
+        } else if span_eq_ascii(data, k, "value") {
+            value = read_string(mut cur, data)?
+            has_value = true
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_name {
+        fail HarError.MissingRequiredField { field: "header.name", offset: opos }
+    }
+    if !has_value {
+        fail HarError.MissingRequiredField { field: "header.value", offset: opos }
+    }
+    Header { name, value, comment }
+}
+
+priv fn parse_headers_array(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Vec<Header> fails { HarError } {
+    enter_array(mut cur, data)?
+    let out: Vec<Header> = []
+    let first: bool = true
+    while array_next(mut cur, data, first)? {
+        first = false
+        if out.len() >= limits.max_array_items {
+            fail HarError.ArrayLimitExceeded { max_items: limits.max_array_items, offset: cur.pos }
+        }
+        out.push(parse_header(mut cur, data)?)
+    }
+    out
+}
+
+priv fn parse_query_string(mut cur: JsonCursor, data: [u8]) -> QueryString fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let name: str = ""
+    let value: str = ""
+    let comment: Option<str> = .None
+    let has_name: bool = false
+    let has_value: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "name") {
+            name = read_string(mut cur, data)?
+            has_name = true
+        } else if span_eq_ascii(data, k, "value") {
+            value = read_string(mut cur, data)?
+            has_value = true
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_name {
+        fail HarError.MissingRequiredField { field: "queryString.name", offset: opos }
+    }
+    if !has_value {
+        fail HarError.MissingRequiredField { field: "queryString.value", offset: opos }
+    }
+    QueryString { name, value, comment }
+}
+
+priv fn parse_query_array(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Vec<QueryString> fails { HarError } {
+    enter_array(mut cur, data)?
+    let out: Vec<QueryString> = []
+    let first: bool = true
+    while array_next(mut cur, data, first)? {
+        first = false
+        if out.len() >= limits.max_array_items {
+            fail HarError.ArrayLimitExceeded { max_items: limits.max_array_items, offset: cur.pos }
+        }
+        out.push(parse_query_string(mut cur, data)?)
+    }
+    out
+}
+
+priv fn parse_cookie(mut cur: JsonCursor, data: [u8]) -> Cookie fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let name: str = ""
+    let value: str = ""
+    let path: Option<str> = .None
+    let domain: Option<str> = .None
+    let expires: Option<str> = .None
+    let http_only: Option<bool> = .None
+    let secure: Option<bool> = .None
+    let comment: Option<str> = .None
+    let has_name: bool = false
+    let has_value: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "name") {
+            name = read_string(mut cur, data)?
+            has_name = true
+        } else if span_eq_ascii(data, k, "value") {
+            value = read_string(mut cur, data)?
+            has_value = true
+        } else if span_eq_ascii(data, k, "path") {
+            if try_consume_null(mut cur, data)? {
+                path = .None
+            } else {
+                path = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "domain") {
+            if try_consume_null(mut cur, data)? {
+                domain = .None
+            } else {
+                domain = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "expires") {
+            if try_consume_null(mut cur, data)? {
+                expires = .None
+            } else {
+                expires = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "httpOnly") {
+            if try_consume_null(mut cur, data)? {
+                http_only = .None
+            } else {
+                http_only = .Some(read_bool(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "secure") {
+            if try_consume_null(mut cur, data)? {
+                secure = .None
+            } else {
+                secure = .Some(read_bool(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_name {
+        fail HarError.MissingRequiredField { field: "cookie.name", offset: opos }
+    }
+    if !has_value {
+        fail HarError.MissingRequiredField { field: "cookie.value", offset: opos }
+    }
+    Cookie { name, value, path, domain, expires, http_only, secure, comment }
+}
+
+priv fn parse_cookies_array(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Vec<Cookie> fails { HarError } {
+    enter_array(mut cur, data)?
+    let out: Vec<Cookie> = []
+    let first: bool = true
+    while array_next(mut cur, data, first)? {
+        first = false
+        if out.len() >= limits.max_array_items {
+            fail HarError.ArrayLimitExceeded { max_items: limits.max_array_items, offset: cur.pos }
+        }
+        out.push(parse_cookie(mut cur, data)?)
+    }
+    out
+}
+
+priv fn parse_post_param(mut cur: JsonCursor, data: [u8]) -> PostParam fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let name: str = ""
+    let value: Option<str> = .None
+    let file_name: Option<str> = .None
+    let content_type: Option<str> = .None
+    let comment: Option<str> = .None
+    let encoding: Option<str> = .None
+    let has_name: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "name") {
+            name = read_string(mut cur, data)?
+            has_name = true
+        } else if span_eq_ascii(data, k, "value") {
+            if try_consume_null(mut cur, data)? {
+                value = .None
+            } else {
+                value = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "fileName") {
+            if try_consume_null(mut cur, data)? {
+                file_name = .None
+            } else {
+                file_name = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "contentType") {
+            if try_consume_null(mut cur, data)? {
+                content_type = .None
+            } else {
+                content_type = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "encoding") {
+            if try_consume_null(mut cur, data)? {
+                encoding = .None
+            } else {
+                encoding = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_name {
+        fail HarError.MissingRequiredField { field: "postData.params.name", offset: opos }
+    }
+    PostParam { name, value, file_name, content_type, comment, encoding }
+}
+
+priv fn parse_post_data(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> PostData fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let mime_type: str = ""
+    let text: Option<str> = .None
+    let params: Option<Vec<PostParam>> = .None
+    let comment: Option<str> = .None
+    let encoding: Option<str> = .None
+    let has_mime: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "mimeType") {
+            mime_type = read_string(mut cur, data)?
+            has_mime = true
+        } else if span_eq_ascii(data, k, "text") {
+            if try_consume_null(mut cur, data)? {
+                text = .None
+            } else {
+                text = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "params") {
+            if try_consume_null(mut cur, data)? {
+                params = .None
+            } else {
+                enter_array(mut cur, data)?
+                let ps: Vec<PostParam> = []
+                let pf: bool = true
+                while array_next(mut cur, data, pf)? {
+                    pf = false
+                    if ps.len() >= limits.max_array_items {
+                        fail HarError.ArrayLimitExceeded { max_items: limits.max_array_items, offset: cur.pos }
+                    }
+                    ps.push(parse_post_param(mut cur, data)?)
+                }
+                params = .Some(move ps)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "encoding") {
+            if try_consume_null(mut cur, data)? {
+                encoding = .None
+            } else {
+                encoding = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_mime {
+        fail HarError.MissingRequiredField { field: "postData.mimeType", offset: opos }
+    }
+    PostData { mime_type, text, params, comment, encoding }
+}
+
+priv fn parse_request(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Request fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let method: str = ""
+    let url: str = ""
+    let http_version: str = ""
+    let cookies: Vec<Cookie> = []
+    let headers: Vec<Header> = []
+    let query_string: Vec<QueryString> = []
+    let post_data: Option<PostData> = .None
+    let headers_size: i64 = -1i64
+    let body_size: i64 = -1i64
+    let comment: Option<str> = .None
+    let headers_compression: Option<i64> = .None
+
+    let has_method: bool = false
+    let has_url: bool = false
+    let has_http_version: bool = false
+    let has_cookies: bool = false
+    let has_headers: bool = false
+    let has_query: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "method") {
+            method = read_string(mut cur, data)?
+            has_method = true
+        } else if span_eq_ascii(data, k, "url") {
+            url = read_string(mut cur, data)?
+            has_url = true
+        } else if span_eq_ascii(data, k, "httpVersion") {
+            http_version = read_string(mut cur, data)?
+            has_http_version = true
+        } else if span_eq_ascii(data, k, "cookies") {
+            cookies = parse_cookies_array(mut cur, data, limits)?
+            has_cookies = true
+        } else if span_eq_ascii(data, k, "headers") {
+            headers = parse_headers_array(mut cur, data, limits)?
+            has_headers = true
+        } else if span_eq_ascii(data, k, "queryString") {
+            query_string = parse_query_array(mut cur, data, limits)?
+            has_query = true
+        } else if span_eq_ascii(data, k, "postData") {
+            if try_consume_null(mut cur, data)? {
+                post_data = .None
+            } else {
+                post_data = .Some(parse_post_data(mut cur, data, limits)?)
+            }
+        } else if span_eq_ascii(data, k, "headersSize") {
+            if try_consume_null(mut cur, data)? {
+                headers_size = -1i64
+            } else {
+                headers_size = read_i64(mut cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "bodySize") {
+            if try_consume_null(mut cur, data)? {
+                body_size = -1i64
+            } else {
+                body_size = read_i64(mut cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "headersCompression") {
+            if try_consume_null(mut cur, data)? {
+                headers_compression = .None
+            } else {
+                headers_compression = .Some(read_i64(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_method {
+        fail HarError.MissingRequiredField { field: "request.method", offset: opos }
+    }
+    if !has_url {
+        fail HarError.MissingRequiredField { field: "request.url", offset: opos }
+    }
+    if !has_http_version {
+        fail HarError.MissingRequiredField { field: "request.httpVersion", offset: opos }
+    }
+    if !has_cookies {
+        fail HarError.MissingRequiredField { field: "request.cookies", offset: opos }
+    }
+    if !has_headers {
+        fail HarError.MissingRequiredField { field: "request.headers", offset: opos }
+    }
+    if !has_query {
+        fail HarError.MissingRequiredField { field: "request.queryString", offset: opos }
+    }
+
+    Request {
+        method,
+        url,
+        http_version,
+        cookies,
+        headers,
+        query_string,
+        post_data,
+        headers_size,
+        body_size,
+        comment,
+        headers_compression,
+    }
+}
+
+priv fn parse_content(mut cur: JsonCursor, data: [u8]) -> Content fails { HarError } {
+    enter_object(mut cur, data)?
+    let size: i64 = -1i64
+    let compression: Option<i64> = .None
+    let mime_type: Option<str> = .None
+    let text: Option<str> = .None
+    let encoding: Option<str> = .None
+    let comment: Option<str> = .None
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "size") {
+            if try_consume_null(mut cur, data)? {
+                size = -1i64
+            } else {
+                size = read_i64(mut cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "compression") {
+            if try_consume_null(mut cur, data)? {
+                compression = .None
+            } else {
+                compression = .Some(read_i64(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "mimeType") {
+            if try_consume_null(mut cur, data)? {
+                mime_type = .None
+            } else {
+                mime_type = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "text") {
+            if try_consume_null(mut cur, data)? {
+                text = .None
+            } else {
+                text = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "encoding") {
+            if try_consume_null(mut cur, data)? {
+                encoding = .None
+            } else {
+                encoding = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    Content { size, compression, mime_type, text, encoding, comment }
+}
+
+priv fn parse_response(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Response fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let status: i64 = 0i64
+    let status_text: str = ""
+    let http_version: str = ""
+    let cookies: Vec<Cookie> = []
+    let headers: Vec<Header> = []
+    let content: Content = Content.default()
+    let redirect_url: Option<str> = .None
+    let headers_size: i64 = -1i64
+    let body_size: i64 = -1i64
+    let comment: Option<str> = .None
+    let headers_compression: Option<i64> = .None
+
+    let has_status: bool = false
+    let has_status_text: bool = false
+    let has_http_version: bool = false
+    let has_cookies: bool = false
+    let has_headers: bool = false
+    let has_content: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "status") {
+            status = read_i64(mut cur, data)?
+            has_status = true
+        } else if span_eq_ascii(data, k, "statusText") {
+            status_text = read_string(mut cur, data)?
+            has_status_text = true
+        } else if span_eq_ascii(data, k, "httpVersion") {
+            http_version = read_string(mut cur, data)?
+            has_http_version = true
+        } else if span_eq_ascii(data, k, "cookies") {
+            cookies = parse_cookies_array(mut cur, data, limits)?
+            has_cookies = true
+        } else if span_eq_ascii(data, k, "headers") {
+            headers = parse_headers_array(mut cur, data, limits)?
+            has_headers = true
+        } else if span_eq_ascii(data, k, "content") {
+            content = parse_content(mut cur, data)?
+            has_content = true
+        } else if span_eq_ascii(data, k, "redirectURL") {
+            if try_consume_null(mut cur, data)? {
+                redirect_url = .None
+            } else {
+                redirect_url = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "headersSize") {
+            if try_consume_null(mut cur, data)? {
+                headers_size = -1i64
+            } else {
+                headers_size = read_i64(mut cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "bodySize") {
+            if try_consume_null(mut cur, data)? {
+                body_size = -1i64
+            } else {
+                body_size = read_i64(mut cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "headersCompression") {
+            if try_consume_null(mut cur, data)? {
+                headers_compression = .None
+            } else {
+                headers_compression = .Some(read_i64(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_status {
+        fail HarError.MissingRequiredField { field: "response.status", offset: opos }
+    }
+    if !has_status_text {
+        fail HarError.MissingRequiredField { field: "response.statusText", offset: opos }
+    }
+    if !has_http_version {
+        fail HarError.MissingRequiredField { field: "response.httpVersion", offset: opos }
+    }
+    if !has_cookies {
+        fail HarError.MissingRequiredField { field: "response.cookies", offset: opos }
+    }
+    if !has_headers {
+        fail HarError.MissingRequiredField { field: "response.headers", offset: opos }
+    }
+    if !has_content {
+        fail HarError.MissingRequiredField { field: "response.content", offset: opos }
+    }
+
+    Response {
+        status,
+        status_text,
+        http_version,
+        cookies,
+        headers,
+        content,
+        redirect_url,
+        headers_size,
+        body_size,
+        comment,
+        headers_compression,
+    }
+}
+
+priv fn parse_cache_state(mut cur: JsonCursor, data: [u8]) -> CacheState fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let expires: Option<str> = .None
+    let last_access: str = ""
+    let e_tag: str = ""
+    let hit_count: i64 = 0i64
+    let comment: Option<str> = .None
+    let has_last_access: bool = false
+    let has_etag: bool = false
+    let has_hit_count: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "expires") {
+            if try_consume_null(mut cur, data)? {
+                expires = .None
+            } else {
+                expires = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "lastAccess") {
+            last_access = read_string(mut cur, data)?
+            has_last_access = true
+        } else if span_eq_ascii(data, k, "eTag") {
+            e_tag = read_string(mut cur, data)?
+            has_etag = true
+        } else if span_eq_ascii(data, k, "hitCount") {
+            hit_count = read_i64(mut cur, data)?
+            has_hit_count = true
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_last_access {
+        fail HarError.MissingRequiredField { field: "cacheState.lastAccess", offset: opos }
+    }
+    if !has_etag {
+        fail HarError.MissingRequiredField { field: "cacheState.eTag", offset: opos }
+    }
+    if !has_hit_count {
+        fail HarError.MissingRequiredField { field: "cacheState.hitCount", offset: opos }
+    }
+    CacheState { expires, last_access, e_tag, hit_count, comment }
+}
+
+priv fn parse_cache(mut cur: JsonCursor, data: [u8]) -> Cache fails { HarError } {
+    enter_object(mut cur, data)?
+    let before_request: Option<CacheState> = .None
+    let after_request: Option<CacheState> = .None
+    let comment: Option<str> = .None
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "beforeRequest") {
+            if try_consume_null(mut cur, data)? {
+                before_request = .None
+            } else {
+                before_request = .Some(parse_cache_state(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "afterRequest") {
+            if try_consume_null(mut cur, data)? {
+                after_request = .None
+            } else {
+                after_request = .Some(parse_cache_state(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    Cache { before_request, after_request, comment }
+}
+
+priv fn parse_timings(mut cur: JsonCursor, data: [u8]) -> Timings fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let blocked: Option<f64> = .Some(-1.0)
+    let dns: Option<f64> = .Some(-1.0)
+    let connect: Option<f64> = .Some(-1.0)
+    let send: f64 = 0.0
+    let wait: f64 = 0.0
+    let receive: f64 = 0.0
+    let ssl: Option<f64> = .Some(-1.0)
+    let comment: Option<str> = .None
+
+    let has_send: bool = false
+    let has_wait: bool = false
+    let has_receive: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "blocked") {
+            if try_consume_null(mut cur, data)? {
+                blocked = .None
+            } else {
+                blocked = .Some(read_f64(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "dns") {
+            if try_consume_null(mut cur, data)? {
+                dns = .None
+            } else {
+                dns = .Some(read_f64(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "connect") {
+            if try_consume_null(mut cur, data)? {
+                connect = .None
+            } else {
+                connect = .Some(read_f64(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "send") {
+            send = read_f64(mut cur, data)?
+            has_send = true
+        } else if span_eq_ascii(data, k, "wait") {
+            wait = read_f64(mut cur, data)?
+            has_wait = true
+        } else if span_eq_ascii(data, k, "receive") {
+            receive = read_f64(mut cur, data)?
+            has_receive = true
+        } else if span_eq_ascii(data, k, "ssl") {
+            if try_consume_null(mut cur, data)? {
+                ssl = .None
+            } else {
+                ssl = .Some(read_f64(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_send {
+        fail HarError.MissingRequiredField { field: "timings.send", offset: opos }
+    }
+    if !has_wait {
+        fail HarError.MissingRequiredField { field: "timings.wait", offset: opos }
+    }
+    if !has_receive {
+        fail HarError.MissingRequiredField { field: "timings.receive", offset: opos }
+    }
+    Timings { blocked, dns, connect, send, wait, receive, ssl, comment }
+}
+
+priv fn parse_entry(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Entry fails { HarError } {
+    let opos: u64 = cur.pos
+    enter_object(mut cur, data)?
+    let pageref: Option<str> = .None
+    let started_date_time: str = ""
+    let time: f64 = 0.0
+    let request: Option<Request> = .None
+    let response: Option<Response> = .None
+    let cache: Option<Cache> = .None
+    let timings: Option<Timings> = .None
+    let server_ip_address: Option<str> = .None
+    let connection: Option<str> = .None
+    let comment: Option<str> = .None
+
+    let has_started: bool = false
+    let has_time: bool = false
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "pageref") {
+            if try_consume_null(mut cur, data)? {
+                pageref = .None
+            } else {
+                pageref = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "startedDateTime") {
+            started_date_time = read_string(mut cur, data)?
+            has_started = true
+        } else if span_eq_ascii(data, k, "time") {
+            time = read_f64(mut cur, data)?
+            has_time = true
+        } else if span_eq_ascii(data, k, "request") {
+            request = .Some(parse_request(mut cur, data, limits)?)
+        } else if span_eq_ascii(data, k, "response") {
+            response = .Some(parse_response(mut cur, data, limits)?)
+        } else if span_eq_ascii(data, k, "cache") {
+            cache = .Some(parse_cache(mut cur, data)?)
+        } else if span_eq_ascii(data, k, "timings") {
+            timings = .Some(parse_timings(mut cur, data)?)
+        } else if span_eq_ascii(data, k, "serverIPAddress") {
+            if try_consume_null(mut cur, data)? {
+                server_ip_address = .None
+            } else {
+                server_ip_address = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "connection") {
+            if try_consume_null(mut cur, data)? {
+                connection = .None
+            } else {
+                connection = .Some(read_string(mut cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    if !has_started {
+        fail HarError.MissingRequiredField { field: "entry.startedDateTime", offset: opos }
+    }
+    if !has_time {
+        fail HarError.MissingRequiredField { field: "entry.time", offset: opos }
+    }
+    let .Some(req) = request else {
+        fail HarError.MissingRequiredField { field: "entry.request", offset: opos }
+    }
+    let .Some(res) = response else {
+        fail HarError.MissingRequiredField { field: "entry.response", offset: opos }
+    }
+    let .Some(ca) = cache else {
+        fail HarError.MissingRequiredField { field: "entry.cache", offset: opos }
+    }
+    let .Some(tm) = timings else {
+        fail HarError.MissingRequiredField { field: "entry.timings", offset: opos }
+    }
+
+    Entry {
+        pageref,
+        started_date_time,
+        time,
+        request: req,
+        response: res,
+        cache: ca,
+        timings: tm,
+        server_ip_address,
+        connection,
+        comment,
+    }
+}
+
+priv fn parse_entries_array(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Vec<Entry> fails { HarError } {
+    enter_array(mut cur, data)?
+    let out: Vec<Entry> = []
+    let first: bool = true
+    while array_next(mut cur, data, first)? {
+        first = false
+        if out.len() >= limits.max_entries {
+            fail HarError.ArrayLimitExceeded { max_items: limits.max_entries, offset: cur.pos }
+        }
+        out.push(parse_entry(mut cur, data, limits)?)
+    }
+    out
+}
+
+priv fn parse_log_object(mut cur: JsonCursor, data: [u8], limits: HarLimits) -> Log fails { HarError } {
+    let opos: u64 = cur.pos
+    let b: u8 = peek_byte(mut cur, data)?
+    if b != 123u8 {
+        fail HarError.MissingLog
+    }
+    enter_object(mut cur, data)?
+    let version: Option<HarVersion> = .None
+    let creator: Option<Creator> = .None
+    let browser: Option<Creator> = .None
+    let pages: Option<Vec<Page>> = .None
+    let entries: Option<Vec<Entry>> = .None
+    let comment: Option<str> = .None
+
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "version") {
+            let vpos: u64 = cur.pos
+            if try_consume_null(mut cur, data)? {
+                version = .None
+            } else {
+                let vsp: RawSpan = scan_string_span(mut cur, data)?
+                if span_eq_ascii(data, vsp, "1.2") {
+                    version = .Some(.V1_2)
+                } else if span_eq_ascii(data, vsp, "1.3") {
+                    version = .Some(.V1_3)
+                } else {
+                    fail HarError.UnsupportedVersion { found: decode_string_span(data, vsp)?, offset: vpos }
+                }
+            }
+        } else if span_eq_ascii(data, k, "creator") {
+            creator = .Some(parse_creator(mut cur, data, "creator")?)
+        } else if span_eq_ascii(data, k, "browser") {
+            if try_consume_null(mut cur, data)? {
+                browser = .None
+            } else {
+                browser = .Some(parse_creator(mut cur, data, "browser")?)
+            }
+        } else if span_eq_ascii(data, k, "pages") {
+            if try_consume_null(mut cur, data)? {
+                pages = .None
+            } else {
+                pages = .Some(parse_pages_array(mut cur, data, limits)?)
+            }
+        } else if span_eq_ascii(data, k, "entries") {
+            entries = .Some(parse_entries_array(mut cur, data, limits)?)
+        } else if span_eq_ascii(data, k, "comment") {
+            if try_consume_null(mut cur, data)? {
+                comment = .None
+            } else {
+                comment = .Some(read_string(mut cur, data)?)
+            }
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    let .Some(ver) = version else {
+        fail HarError.MissingVersion
+    }
+    let .Some(cr) = creator else {
+        fail HarError.MissingRequiredField { field: "log.creator", offset: opos }
+    }
+    let .Some(ents) = entries else {
+        fail HarError.MissingRequiredField { field: "log.entries", offset: opos }
+    }
+
+    Log {
+        version: ver,
+        creator: cr,
+        browser,
+        pages,
+        entries: ents,
+        comment,
+    }
+}
+
+/// Parses a HAR v1.2 / v1.3 JSON byte slice directly into typed structures with custom `limits`.
+pub fn parse_bytes_with_limits(data: [u8], limits: HarLimits) -> Har fails { HarError } {
+    if data.is_empty() {
+        fail HarError.EmptyInput
+    }
+    validate_input_utf8(data)?
+
+    let cur: JsonCursor = JsonCursor.new(data, limits)
+    skip_ws(mut cur, data)
+    if cur.pos >= cur.end {
+        fail HarError.EmptyInput
+    }
+    if data[cur.pos] != 123u8 {
+        fail HarError.MissingLog
+    }
+    enter_object(mut cur, data)?
+
+    let parsed_log: Option<Log> = .None
+    let first: bool = true
+    while object_next(mut cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut cur, data)?
+        if span_eq_ascii(data, k, "log") {
+            parsed_log = .Some(parse_log_object(mut cur, data, limits)?)
+        } else {
+            skip_value(mut cur, data)?
+        }
+    }
+
+    skip_ws(mut cur, data)
+    if cur.pos < cur.end {
+        fail HarError.TrailingData { offset: cur.pos }
+    }
+    let .Some(log) = parsed_log else {
+        fail HarError.MissingLog
+    }
+    Har { log }
+}
+
+/// Parses a HAR v1.2 / v1.3 JSON byte slice using default [[HarLimits]].
+pub fn parse_bytes(data: [u8]) -> Har fails { HarError } {
+    parse_bytes_with_limits(data, HarLimits.default())?
+}
+
+/// Parses a HAR v1.2 / v1.3 JSON string with custom `limits`.
+pub fn parse_str_with_limits(s: str, limits: HarLimits) -> Har fails { HarError } {
+    let raw: [u8] = s
+    parse_bytes_with_limits(raw, limits)?
+}
+
+/// Parses a HAR v1.2 / v1.3 JSON string using default [[HarLimits]].
+pub fn parse_str(s: str) -> Har fails { HarError } {
+    let raw: [u8] = s
+    parse_bytes_with_limits(raw, HarLimits.default())?
+}

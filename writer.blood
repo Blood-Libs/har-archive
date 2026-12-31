@@ -1,0 +1,632 @@
+/// Canonical RFC 8259 JSON serializer for W3C HTTP Archive (HAR v1.2 & v1.3).
+///
+/// Provides [[HarWriter]], [[to_json]], [[to_json_pretty]], [[to_json_pretty_with]], and
+/// [[write_json_into]] with full RFC 8259 string escaping, shortest round-trip IEEE-754
+/// `f64` formatting, and 100% lossless round-trip through [[parse_bytes]].
+namespace har_archive
+
+/// Stateful canonical JSON writer for HAR documents.
+pub struct HarWriter {
+    pub out: std.bytes.Bytes,
+    pub pretty: bool,
+    pub indent: u64,
+    pub level: u64,
+}
+
+/// Constructs a compact [[HarWriter]].
+pub fn HarWriter.new() -> HarWriter {
+    HarWriter {
+        out: std.bytes.Bytes.with_capacity(1024u64),
+        pretty: false,
+        indent: 0u64,
+        level: 0u64,
+    }
+}
+
+/// Constructs a pretty-printing [[HarWriter]] with `indent` spaces per nesting level.
+pub fn HarWriter.pretty(indent: u64) -> HarWriter {
+    HarWriter {
+        out: std.bytes.Bytes.with_capacity(1024u64),
+        pretty: true,
+        indent,
+        level: 0u64,
+    }
+}
+
+priv fn hex_lower_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn write_indent(mut w: HarWriter) {
+    if !w.pretty {
+        return
+    }
+    w.out.push_byte(10u8)
+    let spaces: u64 = w.level * w.indent
+    let i: u64 = 0u64
+    while i < spaces {
+        w.out.push_byte(32u8)
+        i += 1u64
+    }
+}
+
+priv fn write_escaped_str(mut w: HarWriter, s: str) {
+    w.out.push_byte(34u8)
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 34u8 || c == 92u8 || c < 32u8 {
+            if i > seg_start {
+                w.out.push_bytes(b[seg_start..i])
+            }
+            if c == 34u8 {
+                w.out.push_str("\\\"")
+            } else if c == 92u8 {
+                w.out.push_str("\\\\")
+            } else if c == 8u8 {
+                w.out.push_str("\\b")
+            } else if c == 12u8 {
+                w.out.push_str("\\f")
+            } else if c == 10u8 {
+                w.out.push_str("\\n")
+            } else if c == 13u8 {
+                w.out.push_str("\\r")
+            } else if c == 9u8 {
+                w.out.push_str("\\t")
+            } else {
+                w.out.push_str("\\u00")
+                w.out.push_byte(hex_lower_digit((c >> 4u8) & 0x0Fu8))
+                w.out.push_byte(hex_lower_digit(c & 0x0Fu8))
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > seg_start {
+        w.out.push_bytes(b[seg_start..n])
+    }
+    w.out.push_byte(34u8)
+}
+
+priv fn write_f64_json(mut w: HarWriter, x: f64) {
+    if !std.f64.is_finite(x) {
+        w.out.push_str("0.0")
+        return
+    }
+    if x == 0.0 {
+        w.out.push_str("0.0")
+        return
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, x)
+    w.out.push_str(tmp)
+}
+
+priv fn write_bool_json(mut w: HarWriter, v: bool) {
+    if v {
+        w.out.push_str("true")
+    } else {
+        w.out.push_str("false")
+    }
+}
+
+priv fn write_key(mut w: HarWriter, key: str, mut first: bool) {
+    if !first {
+        w.out.push_byte(44u8)
+    }
+    first = false
+    write_indent(mut w)
+    write_escaped_str(mut w, key)
+    if w.pretty {
+        w.out.push_str(": ")
+    } else {
+        w.out.push_byte(58u8)
+    }
+}
+
+priv fn open_obj(mut w: HarWriter) {
+    w.out.push_byte(123u8)
+    w.level += 1u64
+}
+
+priv fn close_obj(mut w: HarWriter, empty: bool) {
+    w.level -= 1u64
+    if !empty {
+        write_indent(mut w)
+    }
+    w.out.push_byte(125u8)
+}
+
+priv fn open_arr(mut w: HarWriter) {
+    w.out.push_byte(91u8)
+    w.level += 1u64
+}
+
+priv fn close_arr(mut w: HarWriter, empty: bool) {
+    w.level -= 1u64
+    if !empty {
+        write_indent(mut w)
+    }
+    w.out.push_byte(93u8)
+}
+
+priv fn write_arr_sep(mut w: HarWriter, idx: u64) {
+    if idx > 0u64 {
+        w.out.push_byte(44u8)
+    }
+    write_indent(mut w)
+}
+
+priv fn write_creator(mut w: HarWriter, c: Creator) {
+    open_obj(mut w)
+    let f: bool = true
+    write_key(mut w, "name", mut f)
+    write_escaped_str(mut w, c.name)
+    write_key(mut w, "version", mut f)
+    write_escaped_str(mut w, c.version)
+    if c.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_opt_default_f64(mut w: HarWriter, key: str, val: Option<f64>, mut first: bool) {
+    write_key(mut w, key, mut first)
+    match val {
+        .Some(v) => write_f64_json(mut w, v),
+        .None => w.out.push_str("null"),
+    }
+}
+
+priv fn write_page_timings(mut w: HarWriter, pt: PageTimings) {
+    open_obj(mut w)
+    let f: bool = true
+    write_opt_default_f64(mut w, "onContentLoad", pt.on_content_load, mut f)
+    write_opt_default_f64(mut w, "onLoad", pt.on_load, mut f)
+    if pt.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_page(mut w: HarWriter, pg: Page) {
+    open_obj(mut w)
+    let f: bool = true
+    write_key(mut w, "startedDateTime", mut f)
+    write_escaped_str(mut w, pg.started_date_time)
+    write_key(mut w, "id", mut f)
+    write_escaped_str(mut w, pg.id)
+    write_key(mut w, "title", mut f)
+    write_escaped_str(mut w, pg.title)
+    write_key(mut w, "pageTimings", mut f)
+    write_page_timings(mut w, pg.page_timings)
+    if pg.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_headers(mut w: HarWriter, headers: Vec<Header>) {
+    open_arr(mut w)
+    let i: u64 = 0u64
+    while i < headers.len() {
+        let .Some(h) = headers.get_view(i) else { break }
+        write_arr_sep(mut w, i)
+        open_obj(mut w)
+        let f: bool = true
+        write_key(mut w, "name", mut f)
+        write_escaped_str(mut w, h.name)
+        write_key(mut w, "value", mut f)
+        write_escaped_str(mut w, h.value)
+        if h.comment is .Some(cm) {
+            write_key(mut w, "comment", mut f)
+            write_escaped_str(mut w, cm)
+        }
+        close_obj(mut w, false)
+        i += 1u64
+    }
+    close_arr(mut w, headers.is_empty())
+}
+
+priv fn write_query_strings(mut w: HarWriter, qs: Vec<QueryString>) {
+    open_arr(mut w)
+    let i: u64 = 0u64
+    while i < qs.len() {
+        let .Some(q) = qs.get_view(i) else { break }
+        write_arr_sep(mut w, i)
+        open_obj(mut w)
+        let f: bool = true
+        write_key(mut w, "name", mut f)
+        write_escaped_str(mut w, q.name)
+        write_key(mut w, "value", mut f)
+        write_escaped_str(mut w, q.value)
+        if q.comment is .Some(cm) {
+            write_key(mut w, "comment", mut f)
+            write_escaped_str(mut w, cm)
+        }
+        close_obj(mut w, false)
+        i += 1u64
+    }
+    close_arr(mut w, qs.is_empty())
+}
+
+priv fn write_cookies(mut w: HarWriter, cookies: Vec<Cookie>) {
+    open_arr(mut w)
+    let i: u64 = 0u64
+    while i < cookies.len() {
+        let .Some(c) = cookies.get_view(i) else { break }
+        write_arr_sep(mut w, i)
+        open_obj(mut w)
+        let f: bool = true
+        write_key(mut w, "name", mut f)
+        write_escaped_str(mut w, c.name)
+        write_key(mut w, "value", mut f)
+        write_escaped_str(mut w, c.value)
+        if c.path is .Some(p) {
+            write_key(mut w, "path", mut f)
+            write_escaped_str(mut w, p)
+        }
+        if c.domain is .Some(d) {
+            write_key(mut w, "domain", mut f)
+            write_escaped_str(mut w, d)
+        }
+        if c.expires is .Some(ex) {
+            write_key(mut w, "expires", mut f)
+            write_escaped_str(mut w, ex)
+        }
+        if c.http_only is .Some(ho) {
+            write_key(mut w, "httpOnly", mut f)
+            write_bool_json(mut w, ho)
+        }
+        if c.secure is .Some(sc) {
+            write_key(mut w, "secure", mut f)
+            write_bool_json(mut w, sc)
+        }
+        if c.comment is .Some(cm) {
+            write_key(mut w, "comment", mut f)
+            write_escaped_str(mut w, cm)
+        }
+        close_obj(mut w, false)
+        i += 1u64
+    }
+    close_arr(mut w, cookies.is_empty())
+}
+
+priv fn write_post_data(mut w: HarWriter, pd: PostData) {
+    open_obj(mut w)
+    let f: bool = true
+    write_key(mut w, "mimeType", mut f)
+    write_escaped_str(mut w, pd.mime_type)
+    if pd.text is .Some(tx) {
+        write_key(mut w, "text", mut f)
+        write_escaped_str(mut w, tx)
+    }
+    if pd.params is .Some(ps) {
+        write_key(mut w, "params", mut f)
+        open_arr(mut w)
+        let i: u64 = 0u64
+        while i < ps.len() {
+            let .Some(pm) = ps.get_view(i) else { break }
+            write_arr_sep(mut w, i)
+            open_obj(mut w)
+            let pf: bool = true
+            write_key(mut w, "name", mut pf)
+            write_escaped_str(mut w, pm.name)
+            if pm.value is .Some(v) {
+                write_key(mut w, "value", mut pf)
+                write_escaped_str(mut w, v)
+            }
+            if pm.file_name is .Some(fnm) {
+                write_key(mut w, "fileName", mut pf)
+                write_escaped_str(mut w, fnm)
+            }
+            if pm.content_type is .Some(ct) {
+                write_key(mut w, "contentType", mut pf)
+                write_escaped_str(mut w, ct)
+            }
+            if pm.comment is .Some(cm) {
+                write_key(mut w, "comment", mut pf)
+                write_escaped_str(mut w, cm)
+            }
+            if pm.encoding is .Some(enc) {
+                write_key(mut w, "encoding", mut pf)
+                write_escaped_str(mut w, enc)
+            }
+            close_obj(mut w, false)
+            i += 1u64
+        }
+        close_arr(mut w, ps.is_empty())
+    }
+    if pd.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    if pd.encoding is .Some(enc) {
+        write_key(mut w, "encoding", mut f)
+        write_escaped_str(mut w, enc)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_request(mut w: HarWriter, req: Request) {
+    open_obj(mut w)
+    let f: bool = true
+    write_key(mut w, "method", mut f)
+    write_escaped_str(mut w, req.method)
+    write_key(mut w, "url", mut f)
+    write_escaped_str(mut w, req.url)
+    write_key(mut w, "httpVersion", mut f)
+    write_escaped_str(mut w, req.http_version)
+    write_key(mut w, "cookies", mut f)
+    write_cookies(mut w, req.cookies)
+    write_key(mut w, "headers", mut f)
+    write_headers(mut w, req.headers)
+    write_key(mut w, "queryString", mut f)
+    write_query_strings(mut w, req.query_string)
+    if req.post_data is .Some(pd) {
+        write_key(mut w, "postData", mut f)
+        write_post_data(mut w, pd)
+    }
+    write_key(mut w, "headersSize", mut f)
+    w.out.push_i64(req.headers_size)
+    write_key(mut w, "bodySize", mut f)
+    w.out.push_i64(req.body_size)
+    if req.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    if req.headers_compression is .Some(hc) {
+        write_key(mut w, "headersCompression", mut f)
+        w.out.push_i64(hc)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_content(mut w: HarWriter, ct: Content) {
+    open_obj(mut w)
+    let f: bool = true
+    write_key(mut w, "size", mut f)
+    w.out.push_i64(ct.size)
+    if ct.compression is .Some(cmp) {
+        write_key(mut w, "compression", mut f)
+        w.out.push_i64(cmp)
+    }
+    if ct.mime_type is .Some(mt) {
+        write_key(mut w, "mimeType", mut f)
+        write_escaped_str(mut w, mt)
+    }
+    if ct.text is .Some(tx) {
+        write_key(mut w, "text", mut f)
+        write_escaped_str(mut w, tx)
+    }
+    if ct.encoding is .Some(enc) {
+        write_key(mut w, "encoding", mut f)
+        write_escaped_str(mut w, enc)
+    }
+    if ct.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_response(mut w: HarWriter, res: Response) {
+    open_obj(mut w)
+    let f: bool = true
+    write_key(mut w, "status", mut f)
+    w.out.push_i64(res.status)
+    write_key(mut w, "statusText", mut f)
+    write_escaped_str(mut w, res.status_text)
+    write_key(mut w, "httpVersion", mut f)
+    write_escaped_str(mut w, res.http_version)
+    write_key(mut w, "cookies", mut f)
+    write_cookies(mut w, res.cookies)
+    write_key(mut w, "headers", mut f)
+    write_headers(mut w, res.headers)
+    write_key(mut w, "content", mut f)
+    write_content(mut w, res.content)
+    if res.redirect_url is .Some(ru) {
+        write_key(mut w, "redirectURL", mut f)
+        write_escaped_str(mut w, ru)
+    }
+    write_key(mut w, "headersSize", mut f)
+    w.out.push_i64(res.headers_size)
+    write_key(mut w, "bodySize", mut f)
+    w.out.push_i64(res.body_size)
+    if res.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    if res.headers_compression is .Some(hc) {
+        write_key(mut w, "headersCompression", mut f)
+        w.out.push_i64(hc)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_cache_state(mut w: HarWriter, cs: CacheState) {
+    open_obj(mut w)
+    let f: bool = true
+    if cs.expires is .Some(ex) {
+        write_key(mut w, "expires", mut f)
+        write_escaped_str(mut w, ex)
+    }
+    write_key(mut w, "lastAccess", mut f)
+    write_escaped_str(mut w, cs.last_access)
+    write_key(mut w, "eTag", mut f)
+    write_escaped_str(mut w, cs.e_tag)
+    write_key(mut w, "hitCount", mut f)
+    w.out.push_i64(cs.hit_count)
+    if cs.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_cache(mut w: HarWriter, ca: Cache) {
+    open_obj(mut w)
+    let f: bool = true
+    if ca.before_request is .Some(br) {
+        write_key(mut w, "beforeRequest", mut f)
+        write_cache_state(mut w, br)
+    }
+    if ca.after_request is .Some(ar) {
+        write_key(mut w, "afterRequest", mut f)
+        write_cache_state(mut w, ar)
+    }
+    if ca.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, f)
+}
+
+priv fn write_timings(mut w: HarWriter, tm: Timings) {
+    open_obj(mut w)
+    let f: bool = true
+    write_opt_default_f64(mut w, "blocked", tm.blocked, mut f)
+    write_opt_default_f64(mut w, "dns", tm.dns, mut f)
+    write_opt_default_f64(mut w, "connect", tm.connect, mut f)
+    write_key(mut w, "send", mut f)
+    write_f64_json(mut w, tm.send)
+    write_key(mut w, "wait", mut f)
+    write_f64_json(mut w, tm.wait)
+    write_key(mut w, "receive", mut f)
+    write_f64_json(mut w, tm.receive)
+    write_opt_default_f64(mut w, "ssl", tm.ssl, mut f)
+    if tm.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+}
+
+priv fn write_entry(mut w: HarWriter, ent: Entry) {
+    open_obj(mut w)
+    let f: bool = true
+    if ent.pageref is .Some(pr) {
+        write_key(mut w, "pageref", mut f)
+        write_escaped_str(mut w, pr)
+    }
+    write_key(mut w, "startedDateTime", mut f)
+    write_escaped_str(mut w, ent.started_date_time)
+    write_key(mut w, "time", mut f)
+    write_f64_json(mut w, ent.time)
+    write_key(mut w, "request", mut f)
+    write_request(mut w, ent.request)
+    write_key(mut w, "response", mut f)
+    write_response(mut w, ent.response)
+    write_key(mut w, "cache", mut f)
+    write_cache(mut w, ent.cache)
+    write_key(mut w, "timings", mut f)
+    write_timings(mut w, ent.timings)
+    if ent.server_ip_address is .Some(ip) {
+        write_key(mut w, "serverIPAddress", mut f)
+        write_escaped_str(mut w, ip)
+    }
+    if ent.connection is .Some(cn) {
+        write_key(mut w, "connection", mut f)
+        write_escaped_str(mut w, cn)
+    }
+    if ent.comment is .Some(cm) {
+        write_key(mut w, "comment", mut f)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+}
+
+/// Writes `har` into `w`'s internal buffer.
+pub fn HarWriter.write_har(mut w: HarWriter, har: Har) {
+    open_obj(mut w)
+    let rf: bool = true
+    write_key(mut w, "log", mut rf)
+
+    open_obj(mut w)
+    let lf: bool = true
+    write_key(mut w, "version", mut lf)
+    write_escaped_str(mut w, har.log.version.as_str())
+    write_key(mut w, "creator", mut lf)
+    write_creator(mut w, har.log.creator)
+    if har.log.browser is .Some(br) {
+        write_key(mut w, "browser", mut lf)
+        write_creator(mut w, br)
+    }
+    if har.log.pages is .Some(pages) {
+        write_key(mut w, "pages", mut lf)
+        open_arr(mut w)
+        let pi: u64 = 0u64
+        while pi < pages.len() {
+            let .Some(pg) = pages.get_view(pi) else { break }
+            write_arr_sep(mut w, pi)
+            write_page(mut w, pg)
+            pi += 1u64
+        }
+        close_arr(mut w, pages.is_empty())
+    }
+    write_key(mut w, "entries", mut lf)
+    open_arr(mut w)
+    let ei: u64 = 0u64
+    while ei < har.log.entries.len() {
+        let .Some(ent) = har.log.entries.get_view(ei) else { break }
+        write_arr_sep(mut w, ei)
+        write_entry(mut w, ent)
+        ei += 1u64
+    }
+    close_arr(mut w, har.log.entries.is_empty())
+    if har.log.comment is .Some(cm) {
+        write_key(mut w, "comment", mut lf)
+        write_escaped_str(mut w, cm)
+    }
+    close_obj(mut w, false)
+    close_obj(mut w, false)
+}
+
+/// Consumes `w` and returns the written UTF-8 JSON `str`.
+pub fn HarWriter.into_str(move w: HarWriter) -> str {
+    w.out.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}
+
+/// Consumes `w` and returns the written UTF-8 JSON bytes.
+pub fn HarWriter.into_bytes(move w: HarWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+/// Serializes `har` directly into caller-provided `out` buffer.
+pub fn write_json_into(har: Har, pretty: bool, indent: u64, mut out: std.bytes.Bytes) {
+    let w: HarWriter = HarWriter {
+        out: std.mem.take(mut out),
+        pretty,
+        indent,
+        level: 0u64,
+    }
+    w.write_har(har)
+    out = move w.out
+}
+
+/// Serializes `har` as compact canonical RFC 8259 JSON.
+pub fn to_json(har: Har) -> str {
+    let w: HarWriter = HarWriter.new()
+    w.write_har(har)
+    w.into_str()
+}
+
+/// Serializes `har` as pretty-printed canonical JSON (2-space indentation).
+pub fn to_json_pretty(har: Har) -> str {
+    to_json_pretty_with(har, 2u64)
+}
+
+/// Serializes `har` as pretty-printed canonical JSON with custom `indent` spaces.
+pub fn to_json_pretty_with(har: Har, indent: u64) -> str {
+    let w: HarWriter = HarWriter.pretty(indent)
+    w.write_har(har)
+    w.into_str()
+}

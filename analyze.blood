@@ -1,0 +1,670 @@
+/// Waterfall performance analyzer, latency percentile calculator, per-domain byte
+/// aggregator (HashDoS-safe via `std.SecureMap`), and HAR v1.2 semantic validator.
+namespace har_archive
+
+/// HTTP response status-code class distribution.
+@derive(Copy, Eq, Show)
+pub struct StatusBreakdown {
+    pub s1xx: u64,
+    pub s2xx: u64,
+    pub s3xx: u64,
+    pub s4xx: u64,
+    pub s5xx: u64,
+    pub other: u64,
+}
+
+/// Cumulative timing phase totals in milliseconds across all entries (non-negative phases only).
+@derive(Copy, Eq, Show)
+pub struct TimingBreakdown {
+    pub total_blocked_ms: f64,
+    pub total_dns_ms: f64,
+    pub total_connect_ms: f64,
+    pub total_ssl_ms: f64,
+    pub total_send_ms: f64,
+    pub total_wait_ms: f64,
+    pub total_receive_ms: f64,
+    pub total_time_ms: f64,
+}
+
+/// Distribution percentiles for entry total latency (`entry.time`) in milliseconds.
+@derive(Copy, Eq, Show)
+pub struct LatencyPercentiles {
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+}
+
+/// Traffic and latency totals aggregated per lowercase URL hostname.
+@derive(Eq, Show)
+pub struct DomainStats {
+    pub domain: str,
+    pub request_count: u64,
+    pub total_response_bytes: i64,
+    pub total_content_bytes: i64,
+    pub total_time_ms: f64,
+    pub error_count: u64,
+}
+
+/// Complete waterfall analysis report produced by [[analyze_waterfall]].
+@derive(Eq, Show)
+pub struct WaterfallReport {
+    pub version: HarVersion,
+    pub page_count: u64,
+    pub total_requests: u64,
+    pub total_request_bytes: i64,
+    pub total_response_bytes: i64,
+    pub total_content_bytes: i64,
+    pub total_compressed_saved_bytes: i64,
+    pub cached_entries: u64,
+    pub status: StatusBreakdown,
+    pub timings: TimingBreakdown,
+    pub latency: LatencyPercentiles,
+    pub domains: Vec<DomainStats>,
+}
+
+/// Validation diagnostic severity.
+@derive(Copy, Eq, Show)
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+/// Single HAR v1.2 / v1.3 semantic validation finding.
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub severity: IssueSeverity,
+    pub path: str,
+    pub message: str,
+}
+
+/// Result of running [[validate_har]] on a parsed [[Har]] document.
+@derive(Eq, Show)
+pub struct ValidationReport {
+    pub issues: Vec<ValidationIssue>,
+}
+
+/// Returns `true` iff no `Error`-level issues were recorded.
+pub fn ValidationReport.passed(r: ValidationReport) -> bool {
+    !r.has_errors()
+}
+
+/// Returns `true` iff at least one `Error`-level issue was recorded.
+pub fn ValidationReport.has_errors(r: ValidationReport) -> bool {
+    let i: u64 = 0u64
+    while i < r.issues.len() {
+        let .Some(iss) = r.issues.get_view(i) else { break }
+        if iss.severity == .Error {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Counts `Error`-level issues in `r`.
+pub fn ValidationReport.error_count(r: ValidationReport) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < r.issues.len() {
+        let .Some(iss) = r.issues.get_view(i) else { break }
+        if iss.severity == .Error {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+/// Counts `Warning`-level issues in `r`.
+pub fn ValidationReport.warning_count(r: ValidationReport) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < r.issues.len() {
+        let .Some(iss) = r.issues.get_view(i) else { break }
+        if iss.severity == .Warning {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn parse_2digits(b: [u8], pos: u64) -> Option<u32> {
+    if !is_ascii_digit(b[pos]) || !is_ascii_digit(b[pos + 1u64]) {
+        return .None
+    }
+    .Some((b[pos] - 48u8).to_u32() * 10u32 + (b[pos + 1u64] - 48u8).to_u32())
+}
+
+/// Validates an ISO 8601 / RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`).
+pub fn is_valid_iso8601_timestamp(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n < 20u64 {
+        return false
+    }
+    if !is_ascii_digit(b[0u64]) || !is_ascii_digit(b[1u64])
+        || !is_ascii_digit(b[2u64]) || !is_ascii_digit(b[3u64]) {
+        return false
+    }
+    if b[4u64] != 45u8 || b[7u64] != 45u8 || (b[10u64] != 84u8 && b[10u64] != 116u8)
+        || b[13u64] != 58u8 || b[16u64] != 58u8 {
+        return false
+    }
+    let .Some(month) = parse_2digits(b, 5u64) else { return false }
+    let .Some(day) = parse_2digits(b, 8u64) else { return false }
+    let .Some(hour) = parse_2digits(b, 11u64) else { return false }
+    let .Some(min) = parse_2digits(b, 14u64) else { return false }
+    let .Some(sec) = parse_2digits(b, 17u64) else { return false }
+    if month < 1u32 || month > 12u32 || day < 1u32 || day > 31u32
+        || hour > 23u32 || min > 59u32 || sec > 60u32 {
+        return false
+    }
+    let p: u64 = 19u64
+    if p < n && b[p] == 46u8 {
+        p += 1u64
+        let frac_start: u64 = p
+        while p < n && is_ascii_digit(b[p]) {
+            p += 1u64
+        }
+        if p == frac_start {
+            return false
+        }
+    }
+    if p >= n {
+        return false
+    }
+    if b[p] == 90u8 || b[p] == 122u8 {
+        return p + 1u64 == n
+    }
+    if b[p] == 43u8 || b[p] == 45u8 {
+        if p + 6u64 != n || b[p + 3u64] != 58u8 {
+            return false
+        }
+        let .Some(th) = parse_2digits(b, p + 1u64) else { return false }
+        let .Some(tm) = parse_2digits(b, p + 4u64) else { return false }
+        return th <= 23u32 && tm <= 59u32
+    }
+    false
+}
+
+/// Extracts the lowercase hostname from an HTTP/HTTPS URL (handles userinfo, `:port`, and IPv6 `[::1]`).
+pub fn extract_url_host(url: str) -> str {
+    let b: [u8] = url
+    let n: u64 = b.len()
+    let start: u64 = 0u64
+
+    // Locate "://"
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if b[i] == 58u8 && b[i + 1u64] == 47u8 && b[i + 2u64] == 47u8 {
+            start = i + 3u64
+            break
+        }
+        i += 1u64
+    }
+    if start >= n {
+        return ""
+    }
+
+    // Authority ends at '/', '?', or '#'
+    let auth_end: u64 = start
+    while auth_end < n {
+        let c: u8 = b[auth_end]
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            break
+        }
+        auth_end += 1u64
+    }
+
+    // Skip optional userinfo "user:pass@"
+    let host_start: u64 = start
+    let k: u64 = start
+    while k < auth_end {
+        if b[k] == 64u8 {
+            host_start = k + 1u64
+        }
+        k += 1u64
+    }
+    if host_start >= auth_end {
+        return ""
+    }
+
+    let host_end: u64 = auth_end
+    if b[host_start] == 91u8 {
+        // Bracketed IPv6 literal
+        let j: u64 = host_start + 1u64
+        while j < auth_end {
+            if b[j] == 93u8 {
+                host_end = j + 1u64
+                break
+            }
+            j += 1u64
+        }
+    } else {
+        // Strip optional :port
+        let j: u64 = host_start
+        while j < auth_end {
+            if b[j] == 58u8 {
+                host_end = j
+                break
+            }
+            j += 1u64
+        }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(host_end - host_start)
+    let p: u64 = host_start
+    while p < host_end {
+        let c: u8 = b[p]
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+        p += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "(invalid-host)",
+    }
+}
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    // Stable in-place binary insertion sort (fast and clean, zero extra allocations)
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: f64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+        i += 1u64
+    }
+}
+
+priv fn percentile_nearest_rank(sorted: Vec<f64>, p_num: u64) -> f64 {
+    let n: u64 = sorted.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    // ceil(p_num / 100 * n) - 1
+    let rank: u64 = (p_num * n + 99u64) / 100u64
+    let idx: u64 = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    sorted[idx]
+}
+
+priv fn domain_comes_before(a: DomainStats, b: DomainStats) -> bool {
+    if a.request_count != b.request_count {
+        return a.request_count > b.request_count
+    }
+    if a.total_response_bytes != b.total_response_bytes {
+        return a.total_response_bytes > b.total_response_bytes
+    }
+    a.domain < b.domain
+}
+
+priv const HAR_SIP_KEY: [u8; 16] = [
+    0x68u8, 0x61u8, 0x72u8, 0x5fu8, 0x61u8, 0x72u8, 0x63u8, 0x68u8,
+    0x69u8, 0x76u8, 0x65u8, 0x5fu8, 0x31u8, 0x2eu8, 0x32u8, 0x21u8,
+]
+
+priv fn sort_domains(mut ds: Vec<DomainStats>) {
+    let n: u64 = ds.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let .Some(prev) = ds.get_view(j - 1u64) else { break }
+            let .Some(curr) = ds.get_view(j) else { break }
+            if domain_comes_before(curr, prev) {
+                ds.swap(j - 1u64, j)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Analyzes an entire parsed [[Har]] document, producing status breakdown, timing phase
+/// totals, latency percentiles (`min`/`p50`/`p90`/`p95`/`p99`/`max`/`mean`), cache count,
+/// transfer byte totals, and HashDoS-safe per-domain statistics.
+pub fn analyze_waterfall(har: Har) -> WaterfallReport {
+    let page_count: u64 = match har.log.pages {
+        .Some(ps) => ps.len(),
+        .None => 0u64,
+    }
+    let n: u64 = har.log.entries.len()
+    let total_req_bytes: i64 = 0i64
+    let total_res_bytes: i64 = 0i64
+    let total_content_bytes: i64 = 0i64
+    let total_saved_bytes: i64 = 0i64
+    let cached_entries: u64 = 0u64
+
+    let s1xx: u64 = 0u64
+    let s2xx: u64 = 0u64
+    let s3xx: u64 = 0u64
+    let s4xx: u64 = 0u64
+    let s5xx: u64 = 0u64
+    let sother: u64 = 0u64
+
+    let tot_blocked: f64 = 0.0
+    let tot_dns: f64 = 0.0
+    let tot_connect: f64 = 0.0
+    let tot_ssl: f64 = 0.0
+    let tot_send: f64 = 0.0
+    let tot_wait: f64 = 0.0
+    let tot_receive: f64 = 0.0
+    let tot_time: f64 = 0.0
+
+    let latencies: Vec<f64> = Vec.with_capacity(n)
+    let domain_idx: std.SecureMap<str, u64> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(HAR_SIP_KEY))
+    let domains: Vec<DomainStats> = []
+
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(ent) = har.log.entries.get_view(i) else { break }
+
+        if ent.request.headers_size > 0i64 {
+            total_req_bytes += ent.request.headers_size
+        }
+        if ent.request.body_size > 0i64 {
+            total_req_bytes += ent.request.body_size
+        }
+
+        let res_bytes: i64 = 0i64
+        if ent.response.headers_size > 0i64 {
+            res_bytes += ent.response.headers_size
+        }
+        if ent.response.body_size > 0i64 {
+            res_bytes += ent.response.body_size
+        }
+        total_res_bytes += res_bytes
+
+        let c_bytes: i64 = if ent.response.content.size > 0i64 { ent.response.content.size } else { 0i64 }
+        total_content_bytes += c_bytes
+        if ent.response.content.compression is .Some(comp) && comp > 0i64 {
+            total_saved_bytes += comp
+        }
+
+        if ent.cache.before_request is .Some(_) || ent.response.status == 304i64 {
+            cached_entries += 1u64
+        }
+
+        let st: i64 = ent.response.status
+        let is_err: bool = false
+        if st >= 100i64 && st < 200i64 {
+            s1xx += 1u64
+        } else if st >= 200i64 && st < 300i64 {
+            s2xx += 1u64
+        } else if st >= 300i64 && st < 400i64 {
+            s3xx += 1u64
+        } else if st >= 400i64 && st < 500i64 {
+            s4xx += 1u64
+            is_err = true
+        } else if st >= 500i64 && st < 600i64 {
+            s5xx += 1u64
+            is_err = true
+        } else {
+            sother += 1u64
+        }
+
+        if ent.timings.blocked is .Some(v) && v > 0.0 {
+            tot_blocked = tot_blocked + v
+        }
+        if ent.timings.dns is .Some(v) && v > 0.0 {
+            tot_dns = tot_dns + v
+        }
+        if ent.timings.connect is .Some(v) && v > 0.0 {
+            tot_connect = tot_connect + v
+        }
+        if ent.timings.ssl is .Some(v) && v > 0.0 {
+            tot_ssl = tot_ssl + v
+        }
+        if ent.timings.send > 0.0 {
+            tot_send = tot_send + ent.timings.send
+        }
+        if ent.timings.wait > 0.0 {
+            tot_wait = tot_wait + ent.timings.wait
+        }
+        if ent.timings.receive > 0.0 {
+            tot_receive = tot_receive + ent.timings.receive
+        }
+
+        let t_ms: f64 = if ent.time > 0.0 { ent.time } else { 0.0 }
+        tot_time = tot_time + t_ms
+        latencies.push(t_ms)
+
+        let host: str = extract_url_host(ent.request.url)
+        let dom_key: str = if host.is_empty() { "(unknown)" } else { host }
+        match domain_idx.get_view(dom_key) {
+            .Some(idx) => {
+                let d: DomainStats = domains[idx]
+                domains[idx] = DomainStats {
+                    domain: d.domain.clone(),
+                    request_count: d.request_count + 1u64,
+                    total_response_bytes: d.total_response_bytes + res_bytes,
+                    total_content_bytes: d.total_content_bytes + c_bytes,
+                    total_time_ms: d.total_time_ms + t_ms,
+                    error_count: d.error_count + (if is_err { 1u64 } else { 0u64 }),
+                }
+            },
+            .None => {
+                let new_idx: u64 = domains.len()
+                domain_idx.insert(dom_key.clone(), new_idx)
+                domains.push(DomainStats {
+                    domain: dom_key,
+                    request_count: 1u64,
+                    total_response_bytes: res_bytes,
+                    total_content_bytes: c_bytes,
+                    total_time_ms: t_ms,
+                    error_count: if is_err { 1u64 } else { 0u64 },
+                })
+            },
+        }
+
+        i += 1u64
+    }
+
+    sort_f64_asc(mut latencies)
+    let latency: LatencyPercentiles = if latencies.is_empty() {
+        LatencyPercentiles {
+            min_ms: 0.0,
+            p50_ms: 0.0,
+            p90_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+            max_ms: 0.0,
+            mean_ms: 0.0,
+        }
+    } else {
+        LatencyPercentiles {
+            min_ms: latencies[0u64],
+            p50_ms: percentile_nearest_rank(latencies, 50u64),
+            p90_ms: percentile_nearest_rank(latencies, 90u64),
+            p95_ms: percentile_nearest_rank(latencies, 95u64),
+            p99_ms: percentile_nearest_rank(latencies, 99u64),
+            max_ms: latencies[latencies.len() - 1u64],
+            mean_ms: tot_time / n.to_f64(),
+        }
+    }
+
+    sort_domains(mut domains)
+
+    WaterfallReport {
+        version: har.log.version,
+        page_count,
+        total_requests: n,
+        total_request_bytes: total_req_bytes,
+        total_response_bytes: total_res_bytes,
+        total_content_bytes: total_content_bytes,
+        total_compressed_saved_bytes: total_saved_bytes,
+        cached_entries,
+        status: StatusBreakdown {
+            s1xx,
+            s2xx,
+            s3xx,
+            s4xx,
+            s5xx,
+            other: sother,
+        },
+        timings: TimingBreakdown {
+            total_blocked_ms: tot_blocked,
+            total_dns_ms: tot_dns,
+            total_connect_ms: tot_connect,
+            total_ssl_ms: tot_ssl,
+            total_send_ms: tot_send,
+            total_wait_ms: tot_wait,
+            total_receive_ms: tot_receive,
+            total_time_ms: tot_time,
+        },
+        latency,
+        domains,
+    }
+}
+
+/// Returns the indices of the up to `limit` slowest entries in descending order of `entry.time`.
+pub fn slowest_entries(har: Har, limit: u64) -> Vec<u64> {
+    let n: u64 = har.log.entries.len()
+    if n == 0u64 || limit == 0u64 {
+        return []
+    }
+    let indices: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        indices.push(i)
+        i += 1u64
+    }
+    // Insertion sort indices by entry.time desc, tie-break by index asc
+    let k: u64 = 1u64
+    while k < n {
+        let cur_idx: u64 = indices[k]
+        let cur_t: f64 = har.log.entries[cur_idx].time
+        let j: u64 = k
+        while j > 0u64 {
+            let prev_idx: u64 = indices[j - 1u64]
+            let prev_t: f64 = har.log.entries[prev_idx].time
+            if cur_t > prev_t {
+                indices[j] = prev_idx
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        indices[j] = cur_idx
+        k += 1u64
+    }
+    let take: u64 = if limit < n { limit } else { n }
+    let out: Vec<u64> = Vec.with_capacity(take)
+    let m: u64 = 0u64
+    while m < take {
+        out.push(indices[m])
+        m += 1u64
+    }
+    out
+}
+
+priv fn push_issue(mut issues: Vec<ValidationIssue>, severity: IssueSeverity, path: str, message: str) {
+    issues.push(ValidationIssue {
+        severity,
+        path: path.clone(),
+        message: message.clone(),
+    })
+}
+
+/// Validates a parsed [[Har]] document against W3C HAR v1.2 / v1.3 semantic rules:
+/// creator metadata, unique `page.id` (HashDoS-safe `std.SecureMap`), ISO 8601 timestamps,
+/// `entry.pageref` referential integrity, HTTP status range, non-negative timings, and
+/// `ssl <= connect` consistency.
+pub fn validate_har(har: Har) -> ValidationReport {
+    let issues: Vec<ValidationIssue> = []
+
+    if har.log.creator.name.is_empty() {
+        push_issue(mut issues, .Error, "log.creator.name", "creator name must not be empty")
+    }
+    if har.log.creator.version.is_empty() {
+        push_issue(mut issues, .Error, "log.creator.version", "creator version must not be empty")
+    }
+
+    let page_ids: std.SecureMap<str, bool> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(HAR_SIP_KEY))
+    if har.log.pages is .Some(pages) {
+        let pi: u64 = 0u64
+        while pi < pages.len() {
+            let .Some(pg) = pages.get_view(pi) else { break }
+            if pg.id.is_empty() {
+                push_issue(mut issues, .Error, "log.pages[$pi].id", "page id must not be empty")
+            } else if page_ids.contains(pg.id) {
+                push_issue(mut issues, .Error, "log.pages[$pi].id", "duplicate page id: ${pg.id}")
+            } else {
+                page_ids.insert(pg.id.clone(), true)
+            }
+            if !is_valid_iso8601_timestamp(pg.started_date_time) {
+                push_issue(mut issues, .Error, "log.pages[$pi].startedDateTime", "invalid ISO 8601 timestamp")
+            }
+            pi += 1u64
+        }
+    }
+
+    let ei: u64 = 0u64
+    while ei < har.log.entries.len() {
+        let .Some(ent) = har.log.entries.get_view(ei) else { break }
+
+        if ent.pageref is .Some(pr) {
+            if !pr.is_empty() && !page_ids.contains(pr) {
+                push_issue(mut issues, .Error, "log.entries[$ei].pageref", "unknown pageref: $pr")
+            }
+        }
+        if !is_valid_iso8601_timestamp(ent.started_date_time) {
+            push_issue(mut issues, .Error, "log.entries[$ei].startedDateTime", "invalid ISO 8601 timestamp")
+        }
+        if ent.time < 0.0 || !std.f64.is_finite(ent.time) {
+            push_issue(mut issues, .Error, "log.entries[$ei].time", "entry time must be finite and >= 0")
+        }
+        if ent.request.method.is_empty() {
+            push_issue(mut issues, .Error, "log.entries[$ei].request.method", "request method must not be empty")
+        }
+        if ent.request.url.is_empty() {
+            push_issue(mut issues, .Error, "log.entries[$ei].request.url", "request url must not be empty")
+        }
+        if ent.request.http_version.is_empty() {
+            push_issue(mut issues, .Warning, "log.entries[$ei].request.httpVersion", "request httpVersion is empty")
+        }
+        if ent.response.status < 0i64 || ent.response.status > 999i64 {
+            push_issue(mut issues, .Error, "log.entries[$ei].response.status", "HTTP status out of range 0..=999")
+        } else if ent.response.status == 0i64 {
+            push_issue(mut issues, .Warning, "log.entries[$ei].response.status", "HTTP status is 0 (aborted or blocked request)")
+        }
+        if ent.response.content.size < -1i64 {
+            push_issue(mut issues, .Error, "log.entries[$ei].response.content.size", "content size must be >= -1")
+        }
+        if ent.timings.send < -1.0 || ent.timings.wait < -1.0 || ent.timings.receive < -1.0 {
+            push_issue(mut issues, .Error, "log.entries[$ei].timings", "required timing phases must be >= -1")
+        }
+        if ent.timings.ssl is .Some(ssl_ms) && ent.timings.connect is .Some(conn_ms) {
+            if ssl_ms >= 0.0 && conn_ms >= 0.0 && ssl_ms > conn_ms + 0.001 {
+                push_issue(mut issues, .Warning, "log.entries[$ei].timings.ssl", "ssl time exceeds connect time (HAR 1.2 includes ssl inside connect)")
+            }
+        }
+        if ent.request.post_data is .Some(pd) {
+            if pd.mime_type.is_empty() {
+                push_issue(mut issues, .Warning, "log.entries[$ei].request.postData.mimeType", "postData mimeType is empty")
+            }
+        }
+
+        ei += 1u64
+    }
+
+    ValidationReport { issues }
+}

@@ -1,0 +1,1278 @@
+/// Zero-allocation streaming W3C HAR scanner and canonical 64-bit FNV-1a digest engine
+/// (`@budget(max_heap_allocs: 0)` proven in Blood BIR VM).
+///
+/// Key-order independent across every HAR object: each nested structure folds its own
+/// sub-digest in canonical field order so `fold_har_stream(raw) == digest_har(parse_bytes(raw)?)`
+/// bit-for-bit on every valid HAR v1.2 / v1.3 document.
+namespace har_archive
+
+priv const HAR_FNV_PRIME: u64 = 0x0100_0000_01b3u64
+priv const HAR_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+
+priv const TAG_LOG: u64 = 0x01u64
+priv const TAG_CREATOR: u64 = 0x02u64
+priv const TAG_PAGE: u64 = 0x03u64
+priv const TAG_ENTRY: u64 = 0x04u64
+priv const TAG_REQUEST: u64 = 0x05u64
+priv const TAG_RESPONSE: u64 = 0x06u64
+priv const TAG_HEADER: u64 = 0x07u64
+priv const TAG_QUERY: u64 = 0x08u64
+priv const TAG_COOKIE: u64 = 0x09u64
+priv const TAG_TIMINGS: u64 = 0x0Au64
+priv const TAG_CONTENT: u64 = 0x0Bu64
+priv const TAG_POSTDATA: u64 = 0x0Cu64
+
+@inline(always)
+@overflow(wrap)
+priv fn hmix(h: u64, v: u64) -> u64 {
+    (h ^ v) * HAR_FNV_PRIME
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_owned_str(s: str) -> u64 {
+    let b: [u8] = s
+    let h: u64 = HAR_FNV_OFFSET
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * HAR_FNV_PRIME
+        i += 1u64
+    }
+    hmix(h, n)
+}
+
+@inline(always)
+priv fn fold_opt_hash(h: u64, opt: Option<u64>) -> u64 {
+    match opt {
+        .Some(v) => hmix(hmix(h, 1u64), v),
+        .None => hmix(h, 0u64),
+    }
+}
+
+@inline(always)
+priv fn fold_opt_str_owned(h: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => hmix(hmix(h, 1u64), hash_owned_str(s)),
+        .None => hmix(h, 0u64),
+    }
+}
+
+/// Canonical IEEE-754 bit pattern for `f64` (maps `-0.0` to `+0.0` = `0`).
+@inline(always)
+pub fn f64_canon_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0u64
+    } else {
+        x.to_bits()
+    }
+}
+
+@inline(always)
+priv fn fold_opt_f64(h: u64, opt: Option<f64>) -> u64 {
+    match opt {
+        .Some(v) => hmix(hmix(h, 1u64), f64_canon_bits(v)),
+        .None => hmix(h, 0u64),
+    }
+}
+
+/// Zero-allocation summary computed in a single streaming pass over a HAR JSON document.
+@derive(Eq, Show)
+pub struct HarSummary {
+    pub version: HarVersion,
+    pub has_browser: bool,
+    pub page_count: u64,
+    pub entry_count: u64,
+    pub request_header_count: u64,
+    pub response_header_count: u64,
+    pub query_param_count: u64,
+    pub cookie_count: u64,
+    pub post_entry_count: u64,
+    pub status_2xx: u64,
+    pub status_3xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub status_other: u64,
+    pub total_request_bytes: i64,
+    pub total_response_bytes: i64,
+    pub total_content_bytes: i64,
+    pub total_time_ms: f64,
+    pub max_entry_time_ms: f64,
+    pub digest: u64,
+}
+
+/// Computes the canonical 64-bit FNV-1a digest of a materialized [[Har]] document.
+///
+/// Matches [[fold_har_stream]] and `scan_har_summary(raw)?.digest` bit-for-bit.
+@overflow(wrap)
+pub fn digest_har(har: Har) -> u64 {
+    let hc: u64 = hmix(HAR_FNV_OFFSET, TAG_CREATOR)
+    hc = hmix(hc, hash_owned_str(har.log.creator.name))
+    hc = hmix(hc, hash_owned_str(har.log.creator.version))
+
+    let pages_count: u64 = 0u64
+    let pages_h: u64 = HAR_FNV_OFFSET
+    if har.log.pages is .Some(pages) {
+        pages_count = pages.len()
+        let pi: u64 = 0u64
+        while pi < pages_count {
+            let .Some(pg) = pages.get_view(pi) else { break }
+            let hp: u64 = hmix(HAR_FNV_OFFSET, TAG_PAGE)
+            hp = hmix(hp, hash_owned_str(pg.id))
+            hp = hmix(hp, hash_owned_str(pg.title))
+            hp = hmix(hp, hash_owned_str(pg.started_date_time))
+            hp = fold_opt_f64(hp, pg.page_timings.on_content_load)
+            hp = fold_opt_f64(hp, pg.page_timings.on_load)
+            pages_h = hmix(pages_h, hp)
+            pi += 1u64
+        }
+    }
+
+    let entries_count: u64 = har.log.entries.len()
+    let entries_h: u64 = HAR_FNV_OFFSET
+    let ei: u64 = 0u64
+    while ei < entries_count {
+        let .Some(ent) = har.log.entries.get_view(ei) else { break }
+
+        // Request
+        let req_hdrs_h: u64 = HAR_FNV_OFFSET
+        let rhi: u64 = 0u64
+        while rhi < ent.request.headers.len() {
+            let .Some(hdr) = ent.request.headers.get_view(rhi) else { break }
+            let hh: u64 = hmix(hmix(hmix(HAR_FNV_OFFSET, TAG_HEADER), hash_owned_str(hdr.name)), hash_owned_str(hdr.value))
+            req_hdrs_h = hmix(req_hdrs_h, hh)
+            rhi += 1u64
+        }
+
+        let query_h: u64 = HAR_FNV_OFFSET
+        let qi: u64 = 0u64
+        while qi < ent.request.query_string.len() {
+            let .Some(qs) = ent.request.query_string.get_view(qi) else { break }
+            let hq: u64 = hmix(hmix(hmix(HAR_FNV_OFFSET, TAG_QUERY), hash_owned_str(qs.name)), hash_owned_str(qs.value))
+            query_h = hmix(query_h, hq)
+            qi += 1u64
+        }
+
+        let req_ck_h: u64 = HAR_FNV_OFFSET
+        let rci: u64 = 0u64
+        while rci < ent.request.cookies.len() {
+            let .Some(ck) = ent.request.cookies.get_view(rci) else { break }
+            let hk: u64 = hmix(hmix(hmix(HAR_FNV_OFFSET, TAG_COOKIE), hash_owned_str(ck.name)), hash_owned_str(ck.value))
+            req_ck_h = hmix(req_ck_h, hk)
+            rci += 1u64
+        }
+
+        let hreq: u64 = hmix(HAR_FNV_OFFSET, TAG_REQUEST)
+        hreq = hmix(hreq, hash_owned_str(ent.request.method))
+        hreq = hmix(hreq, hash_owned_str(ent.request.url))
+        hreq = hmix(hreq, hash_owned_str(ent.request.http_version))
+        hreq = hmix(hmix(hreq, ent.request.headers.len()), req_hdrs_h)
+        hreq = hmix(hmix(hreq, ent.request.query_string.len()), query_h)
+        hreq = hmix(hmix(hreq, ent.request.cookies.len()), req_ck_h)
+        match ent.request.post_data {
+            .Some(pd) => {
+                let hpd: u64 = hmix(HAR_FNV_OFFSET, TAG_POSTDATA)
+                hpd = hmix(hpd, hash_owned_str(pd.mime_type))
+                hpd = fold_opt_str_owned(hpd, pd.text)
+                let pcnt: u64 = match pd.params {
+                    .Some(ps) => ps.len(),
+                    .None => 0u64,
+                }
+                hpd = hmix(hpd, pcnt)
+                hreq = hmix(hmix(hreq, 1u64), hpd)
+            },
+            .None => {
+                hreq = hmix(hreq, 0u64)
+            },
+        }
+        hreq = hmix(hreq, ent.request.headers_size.to_u64())
+        hreq = hmix(hreq, ent.request.body_size.to_u64())
+
+        // Response
+        let res_hdrs_h: u64 = HAR_FNV_OFFSET
+        let shi: u64 = 0u64
+        while shi < ent.response.headers.len() {
+            let .Some(hdr) = ent.response.headers.get_view(shi) else { break }
+            let hh: u64 = hmix(hmix(hmix(HAR_FNV_OFFSET, TAG_HEADER), hash_owned_str(hdr.name)), hash_owned_str(hdr.value))
+            res_hdrs_h = hmix(res_hdrs_h, hh)
+            shi += 1u64
+        }
+
+        let res_ck_h: u64 = HAR_FNV_OFFSET
+        let sci: u64 = 0u64
+        while sci < ent.response.cookies.len() {
+            let .Some(ck) = ent.response.cookies.get_view(sci) else { break }
+            let hk: u64 = hmix(hmix(hmix(HAR_FNV_OFFSET, TAG_COOKIE), hash_owned_str(ck.name)), hash_owned_str(ck.value))
+            res_ck_h = hmix(res_ck_h, hk)
+            sci += 1u64
+        }
+
+        let hct: u64 = hmix(HAR_FNV_OFFSET, TAG_CONTENT)
+        hct = hmix(hct, ent.response.content.size.to_u64())
+        hct = fold_opt_str_owned(hct, ent.response.content.mime_type)
+        hct = fold_opt_str_owned(hct, ent.response.content.text)
+
+        let hres: u64 = hmix(HAR_FNV_OFFSET, TAG_RESPONSE)
+        hres = hmix(hres, ent.response.status.to_u64())
+        hres = hmix(hres, hash_owned_str(ent.response.status_text))
+        hres = hmix(hres, hash_owned_str(ent.response.http_version))
+        hres = hmix(hmix(hres, ent.response.headers.len()), res_hdrs_h)
+        hres = hmix(hmix(hres, ent.response.cookies.len()), res_ck_h)
+        hres = hmix(hres, hct)
+        hres = hmix(hres, ent.response.headers_size.to_u64())
+        hres = hmix(hres, ent.response.body_size.to_u64())
+
+        // Timings
+        let htm: u64 = hmix(HAR_FNV_OFFSET, TAG_TIMINGS)
+        htm = fold_opt_f64(htm, ent.timings.blocked)
+        htm = fold_opt_f64(htm, ent.timings.dns)
+        htm = fold_opt_f64(htm, ent.timings.connect)
+        htm = hmix(htm, f64_canon_bits(ent.timings.send))
+        htm = hmix(htm, f64_canon_bits(ent.timings.wait))
+        htm = hmix(htm, f64_canon_bits(ent.timings.receive))
+        htm = fold_opt_f64(htm, ent.timings.ssl)
+
+        // Entry
+        let he: u64 = hmix(HAR_FNV_OFFSET, TAG_ENTRY)
+        he = fold_opt_str_owned(he, ent.pageref)
+        he = hmix(he, hash_owned_str(ent.started_date_time))
+        he = hmix(he, f64_canon_bits(ent.time))
+        he = hmix(he, hreq)
+        he = hmix(he, hres)
+        he = hmix(he, htm)
+        entries_h = hmix(entries_h, he)
+        ei += 1u64
+    }
+
+    let h: u64 = hmix(HAR_FNV_OFFSET, TAG_LOG)
+    h = hmix(h, hash_owned_str(har.log.version.as_str()))
+    h = hmix(h, hc)
+    h = hmix(hmix(h, pages_count), pages_h)
+    h = hmix(hmix(h, entries_count), entries_h)
+    h
+}
+
+priv struct ScanState {
+    pub cur: JsonCursor,
+    pub limits: HarLimits,
+    pub request_header_count: u64,
+    pub response_header_count: u64,
+    pub query_param_count: u64,
+    pub cookie_count: u64,
+    pub post_entry_count: u64,
+    pub status_2xx: u64,
+    pub status_3xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+    pub status_other: u64,
+    pub total_request_bytes: i64,
+    pub total_response_bytes: i64,
+    pub total_content_bytes: i64,
+    pub total_time_ms: f64,
+    pub max_entry_time_ms: f64,
+}
+
+priv fn scan_creator_obj(mut st: ScanState, data: [u8], is_browser: bool) -> u64 fails { HarError } {
+    let opos: u64 = st.cur.pos
+    enter_object(mut st.cur, data)?
+    let name_h: u64 = 0u64
+    let ver_h: u64 = 0u64
+    let has_name: bool = false
+    let has_ver: bool = false
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "name") {
+            let sp: RawSpan = scan_string_span(mut st.cur, data)?
+            name_h = hash_span_fnv1a(data, sp)
+            has_name = true
+        } else if span_eq_ascii(data, k, "version") {
+            let sp: RawSpan = scan_string_span(mut st.cur, data)?
+            ver_h = hash_span_fnv1a(data, sp)
+            has_ver = true
+        } else if span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+
+    if !has_name {
+        let field: str = if is_browser { "browser.name" } else { "creator.name" }
+        fail HarError.MissingRequiredField { field, offset: opos }
+    }
+    if !has_ver {
+        let field: str = if is_browser { "browser.version" } else { "creator.version" }
+        fail HarError.MissingRequiredField { field, offset: opos }
+    }
+    hmix(hmix(hmix(HAR_FNV_OFFSET, TAG_CREATOR), name_h), ver_h)
+}
+
+priv fn scan_page_timings_obj(mut st: ScanState, data: [u8]) -> (Option<f64>, Option<f64>) fails { HarError } {
+    enter_object(mut st.cur, data)?
+    let ocl: Option<f64> = .Some(-1.0)
+    let ol: Option<f64> = .Some(-1.0)
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "onContentLoad") {
+            if try_consume_null(mut st.cur, data)? {
+                ocl = .None
+            } else {
+                ocl = .Some(read_f64(mut st.cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "onLoad") {
+            if try_consume_null(mut st.cur, data)? {
+                ol = .None
+            } else {
+                ol = .Some(read_f64(mut st.cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+    (ocl, ol)
+}
+
+priv fn scan_pages_arr(mut st: ScanState, data: [u8]) -> (u64, u64) fails { HarError } {
+    enter_array(mut st.cur, data)?
+    let cnt: u64 = 0u64
+    let pages_h: u64 = HAR_FNV_OFFSET
+    let first: bool = true
+    while array_next(mut st.cur, data, first)? {
+        first = false
+        if cnt >= st.limits.max_pages {
+            fail HarError.ArrayLimitExceeded { max_items: st.limits.max_pages, offset: st.cur.pos }
+        }
+        let opos: u64 = st.cur.pos
+        enter_object(mut st.cur, data)?
+        let id_h: u64 = 0u64
+        let title_h: u64 = 0u64
+        let started_h: u64 = 0u64
+        let ocl: Option<f64> = .Some(-1.0)
+        let ol: Option<f64> = .Some(-1.0)
+        let has_id: bool = false
+        let has_title: bool = false
+        let has_started: bool = false
+        let has_timings: bool = false
+
+        let f2: bool = true
+        while object_next(mut st.cur, data, f2)? {
+            f2 = false
+            let k: RawSpan = read_key_span(mut st.cur, data)?
+            if span_eq_ascii(data, k, "startedDateTime") {
+                started_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+                has_started = true
+            } else if span_eq_ascii(data, k, "id") {
+                id_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+                has_id = true
+            } else if span_eq_ascii(data, k, "title") {
+                title_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+                has_title = true
+            } else if span_eq_ascii(data, k, "pageTimings") {
+                let (c_ms, l_ms) = scan_page_timings_obj(mut st, data)?
+                ocl = c_ms
+                ol = l_ms
+                has_timings = true
+            } else if span_eq_ascii(data, k, "comment") {
+                if !try_consume_null(mut st.cur, data)? {
+                    let _ = scan_string_span(mut st.cur, data)?
+                }
+            } else {
+                skip_value(mut st.cur, data)?
+            }
+        }
+        if !has_started {
+            fail HarError.MissingRequiredField { field: "page.startedDateTime", offset: opos }
+        }
+        if !has_id {
+            fail HarError.MissingRequiredField { field: "page.id", offset: opos }
+        }
+        if !has_title {
+            fail HarError.MissingRequiredField { field: "page.title", offset: opos }
+        }
+        if !has_timings {
+            fail HarError.MissingRequiredField { field: "page.pageTimings", offset: opos }
+        }
+        let hp: u64 = hmix(HAR_FNV_OFFSET, TAG_PAGE)
+        hp = hmix(hp, id_h)
+        hp = hmix(hp, title_h)
+        hp = hmix(hp, started_h)
+        hp = fold_opt_f64(hp, ocl)
+        hp = fold_opt_f64(hp, ol)
+        pages_h = hmix(pages_h, hp)
+        cnt += 1u64
+    }
+    (cnt, pages_h)
+}
+
+priv fn scan_nv_array(mut st: ScanState, data: [u8], tag: u64, is_cookie: bool, field_kind: u8) -> (u64, u64) fails { HarError } {
+    enter_array(mut st.cur, data)?
+    let cnt: u64 = 0u64
+    let arr_h: u64 = HAR_FNV_OFFSET
+    let first: bool = true
+    while array_next(mut st.cur, data, first)? {
+        first = false
+        if cnt >= st.limits.max_array_items {
+            fail HarError.ArrayLimitExceeded { max_items: st.limits.max_array_items, offset: st.cur.pos }
+        }
+        let opos: u64 = st.cur.pos
+        enter_object(mut st.cur, data)?
+        let name_h: u64 = 0u64
+        let val_h: u64 = 0u64
+        let has_name: bool = false
+        let has_val: bool = false
+        let f2: bool = true
+        while object_next(mut st.cur, data, f2)? {
+            f2 = false
+            let k: RawSpan = read_key_span(mut st.cur, data)?
+            if span_eq_ascii(data, k, "name") {
+                name_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+                has_name = true
+            } else if span_eq_ascii(data, k, "value") {
+                val_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+                has_val = true
+            } else if is_cookie && (span_eq_ascii(data, k, "httpOnly") || span_eq_ascii(data, k, "secure")) {
+                if !try_consume_null(mut st.cur, data)? {
+                    let _ = read_bool(mut st.cur, data)?
+                }
+            } else if is_cookie && (span_eq_ascii(data, k, "path") || span_eq_ascii(data, k, "domain") || span_eq_ascii(data, k, "expires")) {
+                if !try_consume_null(mut st.cur, data)? {
+                    let _ = scan_string_span(mut st.cur, data)?
+                }
+            } else if span_eq_ascii(data, k, "comment") {
+                if !try_consume_null(mut st.cur, data)? {
+                    let _ = scan_string_span(mut st.cur, data)?
+                }
+            } else {
+                skip_value(mut st.cur, data)?
+            }
+        }
+        if !has_name {
+            let fname: str = if field_kind == 0u8 { "header.name" } else if field_kind == 1u8 { "queryString.name" } else { "cookie.name" }
+            fail HarError.MissingRequiredField { field: fname, offset: opos }
+        }
+        if !has_val {
+            let fval: str = if field_kind == 0u8 { "header.value" } else if field_kind == 1u8 { "queryString.value" } else { "cookie.value" }
+            fail HarError.MissingRequiredField { field: fval, offset: opos }
+        }
+        let item_h: u64 = hmix(hmix(hmix(HAR_FNV_OFFSET, tag), name_h), val_h)
+        arr_h = hmix(arr_h, item_h)
+        cnt += 1u64
+    }
+    (cnt, arr_h)
+}
+
+priv fn scan_post_data_obj(mut st: ScanState, data: [u8]) -> u64 fails { HarError } {
+    let opos: u64 = st.cur.pos
+    enter_object(mut st.cur, data)?
+    let mime_h: u64 = 0u64
+    let text_h: Option<u64> = .None
+    let param_count: u64 = 0u64
+    let has_mime: bool = false
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "mimeType") {
+            mime_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+            has_mime = true
+        } else if span_eq_ascii(data, k, "text") {
+            if try_consume_null(mut st.cur, data)? {
+                text_h = .None
+            } else {
+                text_h = .Some(hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?))
+            }
+        } else if span_eq_ascii(data, k, "params") {
+            if try_consume_null(mut st.cur, data)? {
+                param_count = 0u64
+            } else {
+                enter_array(mut st.cur, data)?
+                let pcnt: u64 = 0u64
+                let pf: bool = true
+                while array_next(mut st.cur, data, pf)? {
+                    pf = false
+                    if pcnt >= st.limits.max_array_items {
+                        fail HarError.ArrayLimitExceeded { max_items: st.limits.max_array_items, offset: st.cur.pos }
+                    }
+                    let ppos: u64 = st.cur.pos
+                    enter_object(mut st.cur, data)?
+                    let has_pname: bool = false
+                    let f3: bool = true
+                    while object_next(mut st.cur, data, f3)? {
+                        f3 = false
+                        let pk: RawSpan = read_key_span(mut st.cur, data)?
+                        if span_eq_ascii(data, pk, "name") {
+                            let _ = scan_string_span(mut st.cur, data)?
+                            has_pname = true
+                        } else if span_eq_ascii(data, pk, "value") || span_eq_ascii(data, pk, "fileName")
+                            || span_eq_ascii(data, pk, "contentType") || span_eq_ascii(data, pk, "comment")
+                            || span_eq_ascii(data, pk, "encoding") {
+                            if !try_consume_null(mut st.cur, data)? {
+                                let _ = scan_string_span(mut st.cur, data)?
+                            }
+                        } else {
+                            skip_value(mut st.cur, data)?
+                        }
+                    }
+                    if !has_pname {
+                        fail HarError.MissingRequiredField { field: "postData.params.name", offset: ppos }
+                    }
+                    pcnt += 1u64
+                }
+                param_count = pcnt
+            }
+        } else if span_eq_ascii(data, k, "comment") || span_eq_ascii(data, k, "encoding") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+    if !has_mime {
+        fail HarError.MissingRequiredField { field: "postData.mimeType", offset: opos }
+    }
+    let hpd: u64 = hmix(HAR_FNV_OFFSET, TAG_POSTDATA)
+    hpd = hmix(hpd, mime_h)
+    hpd = fold_opt_hash(hpd, text_h)
+    hmix(hpd, param_count)
+}
+
+priv fn scan_request_obj(mut st: ScanState, data: [u8]) -> u64 fails { HarError } {
+    let opos: u64 = st.cur.pos
+    enter_object(mut st.cur, data)?
+    let method_h: u64 = 0u64
+    let url_h: u64 = 0u64
+    let http_ver_h: u64 = 0u64
+    let hdr_cnt: u64 = 0u64
+    let hdr_h: u64 = HAR_FNV_OFFSET
+    let qs_cnt: u64 = 0u64
+    let qs_h: u64 = HAR_FNV_OFFSET
+    let ck_cnt: u64 = 0u64
+    let ck_h: u64 = HAR_FNV_OFFSET
+    let pd_h: Option<u64> = .None
+    let headers_size: i64 = -1i64
+    let body_size: i64 = -1i64
+
+    let has_method: bool = false
+    let has_url: bool = false
+    let has_http_ver: bool = false
+    let has_cookies: bool = false
+    let has_headers: bool = false
+    let has_query: bool = false
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "method") {
+            method_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+            has_method = true
+        } else if span_eq_ascii(data, k, "url") {
+            url_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+            has_url = true
+        } else if span_eq_ascii(data, k, "httpVersion") {
+            http_ver_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+            has_http_ver = true
+        } else if span_eq_ascii(data, k, "headers") {
+            let (c, h) = scan_nv_array(mut st, data, TAG_HEADER, false, 0u8)?
+            hdr_cnt = c
+            hdr_h = h
+            has_headers = true
+        } else if span_eq_ascii(data, k, "queryString") {
+            let (c, h) = scan_nv_array(mut st, data, TAG_QUERY, false, 1u8)?
+            qs_cnt = c
+            qs_h = h
+            has_query = true
+        } else if span_eq_ascii(data, k, "cookies") {
+            let (c, h) = scan_nv_array(mut st, data, TAG_COOKIE, true, 2u8)?
+            ck_cnt = c
+            ck_h = h
+            has_cookies = true
+        } else if span_eq_ascii(data, k, "postData") {
+            if try_consume_null(mut st.cur, data)? {
+                pd_h = .None
+            } else {
+                pd_h = .Some(scan_post_data_obj(mut st, data)?)
+            }
+        } else if span_eq_ascii(data, k, "headersSize") {
+            if try_consume_null(mut st.cur, data)? {
+                headers_size = -1i64
+            } else {
+                headers_size = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "bodySize") {
+            if try_consume_null(mut st.cur, data)? {
+                body_size = -1i64
+            } else {
+                body_size = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "headersCompression") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+
+    if !has_method {
+        fail HarError.MissingRequiredField { field: "request.method", offset: opos }
+    }
+    if !has_url {
+        fail HarError.MissingRequiredField { field: "request.url", offset: opos }
+    }
+    if !has_http_ver {
+        fail HarError.MissingRequiredField { field: "request.httpVersion", offset: opos }
+    }
+    if !has_cookies {
+        fail HarError.MissingRequiredField { field: "request.cookies", offset: opos }
+    }
+    if !has_headers {
+        fail HarError.MissingRequiredField { field: "request.headers", offset: opos }
+    }
+    if !has_query {
+        fail HarError.MissingRequiredField { field: "request.queryString", offset: opos }
+    }
+
+    st.request_header_count += hdr_cnt
+    st.query_param_count += qs_cnt
+    st.cookie_count += ck_cnt
+    if pd_h is .Some(_) {
+        st.post_entry_count += 1u64
+    }
+    if headers_size > 0i64 {
+        st.total_request_bytes += headers_size
+    }
+    if body_size > 0i64 {
+        st.total_request_bytes += body_size
+    }
+
+    let hreq: u64 = hmix(HAR_FNV_OFFSET, TAG_REQUEST)
+    hreq = hmix(hreq, method_h)
+    hreq = hmix(hreq, url_h)
+    hreq = hmix(hreq, http_ver_h)
+    hreq = hmix(hmix(hreq, hdr_cnt), hdr_h)
+    hreq = hmix(hmix(hreq, qs_cnt), qs_h)
+    hreq = hmix(hmix(hreq, ck_cnt), ck_h)
+    hreq = fold_opt_hash(hreq, pd_h)
+    hreq = hmix(hreq, headers_size.to_u64())
+    hmix(hreq, body_size.to_u64())
+}
+
+priv fn scan_content_obj(mut st: ScanState, data: [u8]) -> (i64, u64) fails { HarError } {
+    enter_object(mut st.cur, data)?
+    let size: i64 = -1i64
+    let mime_h: Option<u64> = .None
+    let text_h: Option<u64> = .None
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "size") {
+            if try_consume_null(mut st.cur, data)? {
+                size = -1i64
+            } else {
+                size = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "compression") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "mimeType") {
+            if try_consume_null(mut st.cur, data)? {
+                mime_h = .None
+            } else {
+                mime_h = .Some(hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?))
+            }
+        } else if span_eq_ascii(data, k, "text") {
+            if try_consume_null(mut st.cur, data)? {
+                text_h = .None
+            } else {
+                text_h = .Some(hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?))
+            }
+        } else if span_eq_ascii(data, k, "encoding") || span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+
+    let hct: u64 = hmix(HAR_FNV_OFFSET, TAG_CONTENT)
+    hct = hmix(hct, size.to_u64())
+    hct = fold_opt_hash(hct, mime_h)
+    hct = fold_opt_hash(hct, text_h)
+    (size, hct)
+}
+
+priv fn scan_response_obj(mut st: ScanState, data: [u8]) -> u64 fails { HarError } {
+    let opos: u64 = st.cur.pos
+    enter_object(mut st.cur, data)?
+    let status: i64 = 0i64
+    let status_text_h: u64 = 0u64
+    let http_ver_h: u64 = 0u64
+    let hdr_cnt: u64 = 0u64
+    let hdr_h: u64 = HAR_FNV_OFFSET
+    let ck_cnt: u64 = 0u64
+    let ck_h: u64 = HAR_FNV_OFFSET
+    let content_size: i64 = -1i64
+    let content_h: u64 = 0u64
+    let headers_size: i64 = -1i64
+    let body_size: i64 = -1i64
+
+    let has_status: bool = false
+    let has_status_text: bool = false
+    let has_http_ver: bool = false
+    let has_cookies: bool = false
+    let has_headers: bool = false
+    let has_content: bool = false
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "status") {
+            status = read_i64(mut st.cur, data)?
+            has_status = true
+        } else if span_eq_ascii(data, k, "statusText") {
+            status_text_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+            has_status_text = true
+        } else if span_eq_ascii(data, k, "httpVersion") {
+            http_ver_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+            has_http_ver = true
+        } else if span_eq_ascii(data, k, "headers") {
+            let (c, h) = scan_nv_array(mut st, data, TAG_HEADER, false, 0u8)?
+            hdr_cnt = c
+            hdr_h = h
+            has_headers = true
+        } else if span_eq_ascii(data, k, "cookies") {
+            let (c, h) = scan_nv_array(mut st, data, TAG_COOKIE, true, 2u8)?
+            ck_cnt = c
+            ck_h = h
+            has_cookies = true
+        } else if span_eq_ascii(data, k, "content") {
+            let (csz, ch) = scan_content_obj(mut st, data)?
+            content_size = csz
+            content_h = ch
+            has_content = true
+        } else if span_eq_ascii(data, k, "headersSize") {
+            if try_consume_null(mut st.cur, data)? {
+                headers_size = -1i64
+            } else {
+                headers_size = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "bodySize") {
+            if try_consume_null(mut st.cur, data)? {
+                body_size = -1i64
+            } else {
+                body_size = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "headersCompression") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = read_i64(mut st.cur, data)?
+            }
+        } else if span_eq_ascii(data, k, "redirectURL") || span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+
+    if !has_status {
+        fail HarError.MissingRequiredField { field: "response.status", offset: opos }
+    }
+    if !has_status_text {
+        fail HarError.MissingRequiredField { field: "response.statusText", offset: opos }
+    }
+    if !has_http_ver {
+        fail HarError.MissingRequiredField { field: "response.httpVersion", offset: opos }
+    }
+    if !has_cookies {
+        fail HarError.MissingRequiredField { field: "response.cookies", offset: opos }
+    }
+    if !has_headers {
+        fail HarError.MissingRequiredField { field: "response.headers", offset: opos }
+    }
+    if !has_content {
+        fail HarError.MissingRequiredField { field: "response.content", offset: opos }
+    }
+
+    st.response_header_count += hdr_cnt
+    st.cookie_count += ck_cnt
+    if status >= 200i64 && status < 300i64 {
+        st.status_2xx += 1u64
+    } else if status >= 300i64 && status < 400i64 {
+        st.status_3xx += 1u64
+    } else if status >= 400i64 && status < 500i64 {
+        st.status_4xx += 1u64
+    } else if status >= 500i64 && status < 600i64 {
+        st.status_5xx += 1u64
+    } else {
+        st.status_other += 1u64
+    }
+    if headers_size > 0i64 {
+        st.total_response_bytes += headers_size
+    }
+    if body_size > 0i64 {
+        st.total_response_bytes += body_size
+    }
+    if content_size > 0i64 {
+        st.total_content_bytes += content_size
+    }
+
+    let hres: u64 = hmix(HAR_FNV_OFFSET, TAG_RESPONSE)
+    hres = hmix(hres, status.to_u64())
+    hres = hmix(hres, status_text_h)
+    hres = hmix(hres, http_ver_h)
+    hres = hmix(hmix(hres, hdr_cnt), hdr_h)
+    hres = hmix(hmix(hres, ck_cnt), ck_h)
+    hres = hmix(hres, content_h)
+    hres = hmix(hres, headers_size.to_u64())
+    hmix(hres, body_size.to_u64())
+}
+
+priv fn scan_cache_state_obj(mut st: ScanState, data: [u8]) fails { HarError } {
+    let opos: u64 = st.cur.pos
+    enter_object(mut st.cur, data)?
+    let has_last: bool = false
+    let has_etag: bool = false
+    let has_hit: bool = false
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "lastAccess") {
+            let _ = scan_string_span(mut st.cur, data)?
+            has_last = true
+        } else if span_eq_ascii(data, k, "eTag") {
+            let _ = scan_string_span(mut st.cur, data)?
+            has_etag = true
+        } else if span_eq_ascii(data, k, "hitCount") {
+            let _ = read_i64(mut st.cur, data)?
+            has_hit = true
+        } else if span_eq_ascii(data, k, "expires") || span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+    if !has_last {
+        fail HarError.MissingRequiredField { field: "cacheState.lastAccess", offset: opos }
+    }
+    if !has_etag {
+        fail HarError.MissingRequiredField { field: "cacheState.eTag", offset: opos }
+    }
+    if !has_hit {
+        fail HarError.MissingRequiredField { field: "cacheState.hitCount", offset: opos }
+    }
+}
+
+priv fn scan_cache_obj(mut st: ScanState, data: [u8]) fails { HarError } {
+    enter_object(mut st.cur, data)?
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "beforeRequest") || span_eq_ascii(data, k, "afterRequest") {
+            if !try_consume_null(mut st.cur, data)? {
+                scan_cache_state_obj(mut st, data)?
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+}
+
+priv fn scan_timings_obj(mut st: ScanState, data: [u8]) -> u64 fails { HarError } {
+    let opos: u64 = st.cur.pos
+    enter_object(mut st.cur, data)?
+    let blocked: Option<f64> = .Some(-1.0)
+    let dns: Option<f64> = .Some(-1.0)
+    let connect: Option<f64> = .Some(-1.0)
+    let send: f64 = 0.0
+    let wait: f64 = 0.0
+    let receive: f64 = 0.0
+    let ssl: Option<f64> = .Some(-1.0)
+    let has_send: bool = false
+    let has_wait: bool = false
+    let has_receive: bool = false
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "blocked") {
+            if try_consume_null(mut st.cur, data)? {
+                blocked = .None
+            } else {
+                blocked = .Some(read_f64(mut st.cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "dns") {
+            if try_consume_null(mut st.cur, data)? {
+                dns = .None
+            } else {
+                dns = .Some(read_f64(mut st.cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "connect") {
+            if try_consume_null(mut st.cur, data)? {
+                connect = .None
+            } else {
+                connect = .Some(read_f64(mut st.cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "send") {
+            send = read_f64(mut st.cur, data)?
+            has_send = true
+        } else if span_eq_ascii(data, k, "wait") {
+            wait = read_f64(mut st.cur, data)?
+            has_wait = true
+        } else if span_eq_ascii(data, k, "receive") {
+            receive = read_f64(mut st.cur, data)?
+            has_receive = true
+        } else if span_eq_ascii(data, k, "ssl") {
+            if try_consume_null(mut st.cur, data)? {
+                ssl = .None
+            } else {
+                ssl = .Some(read_f64(mut st.cur, data)?)
+            }
+        } else if span_eq_ascii(data, k, "comment") {
+            if !try_consume_null(mut st.cur, data)? {
+                let _ = scan_string_span(mut st.cur, data)?
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+
+    if !has_send {
+        fail HarError.MissingRequiredField { field: "timings.send", offset: opos }
+    }
+    if !has_wait {
+        fail HarError.MissingRequiredField { field: "timings.wait", offset: opos }
+    }
+    if !has_receive {
+        fail HarError.MissingRequiredField { field: "timings.receive", offset: opos }
+    }
+
+    let htm: u64 = hmix(HAR_FNV_OFFSET, TAG_TIMINGS)
+    htm = fold_opt_f64(htm, blocked)
+    htm = fold_opt_f64(htm, dns)
+    htm = fold_opt_f64(htm, connect)
+    htm = hmix(htm, f64_canon_bits(send))
+    htm = hmix(htm, f64_canon_bits(wait))
+    htm = hmix(htm, f64_canon_bits(receive))
+    fold_opt_f64(htm, ssl)
+}
+
+priv fn scan_entries_arr(mut st: ScanState, data: [u8]) -> (u64, u64) fails { HarError } {
+    enter_array(mut st.cur, data)?
+    let cnt: u64 = 0u64
+    let entries_h: u64 = HAR_FNV_OFFSET
+    let first: bool = true
+    while array_next(mut st.cur, data, first)? {
+        first = false
+        if cnt >= st.limits.max_entries {
+            fail HarError.ArrayLimitExceeded { max_items: st.limits.max_entries, offset: st.cur.pos }
+        }
+        let opos: u64 = st.cur.pos
+        enter_object(mut st.cur, data)?
+        let pageref_h: Option<u64> = .None
+        let started_h: u64 = 0u64
+        let time_val: f64 = 0.0
+        let req_h: u64 = 0u64
+        let res_h: u64 = 0u64
+        let tim_h: u64 = 0u64
+
+        let has_started: bool = false
+        let has_time: bool = false
+        let has_req: bool = false
+        let has_res: bool = false
+        let has_cache: bool = false
+        let has_timings: bool = false
+
+        let f2: bool = true
+        while object_next(mut st.cur, data, f2)? {
+            f2 = false
+            let k: RawSpan = read_key_span(mut st.cur, data)?
+            if span_eq_ascii(data, k, "pageref") {
+                if try_consume_null(mut st.cur, data)? {
+                    pageref_h = .None
+                } else {
+                    pageref_h = .Some(hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?))
+                }
+            } else if span_eq_ascii(data, k, "startedDateTime") {
+                started_h = hash_span_fnv1a(data, scan_string_span(mut st.cur, data)?)
+                has_started = true
+            } else if span_eq_ascii(data, k, "time") {
+                time_val = read_f64(mut st.cur, data)?
+                has_time = true
+            } else if span_eq_ascii(data, k, "request") {
+                req_h = scan_request_obj(mut st, data)?
+                has_req = true
+            } else if span_eq_ascii(data, k, "response") {
+                res_h = scan_response_obj(mut st, data)?
+                has_res = true
+            } else if span_eq_ascii(data, k, "cache") {
+                scan_cache_obj(mut st, data)?
+                has_cache = true
+            } else if span_eq_ascii(data, k, "timings") {
+                tim_h = scan_timings_obj(mut st, data)?
+                has_timings = true
+            } else if span_eq_ascii(data, k, "serverIPAddress") || span_eq_ascii(data, k, "connection") || span_eq_ascii(data, k, "comment") {
+                if !try_consume_null(mut st.cur, data)? {
+                    let _ = scan_string_span(mut st.cur, data)?
+                }
+            } else {
+                skip_value(mut st.cur, data)?
+            }
+        }
+
+        if !has_started {
+            fail HarError.MissingRequiredField { field: "entry.startedDateTime", offset: opos }
+        }
+        if !has_time {
+            fail HarError.MissingRequiredField { field: "entry.time", offset: opos }
+        }
+        if !has_req {
+            fail HarError.MissingRequiredField { field: "entry.request", offset: opos }
+        }
+        if !has_res {
+            fail HarError.MissingRequiredField { field: "entry.response", offset: opos }
+        }
+        if !has_cache {
+            fail HarError.MissingRequiredField { field: "entry.cache", offset: opos }
+        }
+        if !has_timings {
+            fail HarError.MissingRequiredField { field: "entry.timings", offset: opos }
+        }
+
+        if time_val > 0.0 {
+            st.total_time_ms = st.total_time_ms + time_val
+        }
+        if time_val > st.max_entry_time_ms {
+            st.max_entry_time_ms = time_val
+        }
+
+        let he: u64 = hmix(HAR_FNV_OFFSET, TAG_ENTRY)
+        he = fold_opt_hash(he, pageref_h)
+        he = hmix(he, started_h)
+        he = hmix(he, f64_canon_bits(time_val))
+        he = hmix(he, req_h)
+        he = hmix(he, res_h)
+        he = hmix(he, tim_h)
+        entries_h = hmix(entries_h, he)
+        cnt += 1u64
+    }
+    (cnt, entries_h)
+}
+
+/// Scans an entire W3C HAR JSON document in one zero-allocation pass, returning traffic
+/// counters and the canonical 64-bit FNV-1a digest matching [[digest_har]].
+///
+/// Proven `@budget(max_heap_allocs: 0)` on valid documents in the Blood BIR VM.
+pub fn scan_har_summary_with_limits(data: [u8], limits: HarLimits) -> HarSummary fails { HarError } {
+    if data.is_empty() {
+        fail HarError.EmptyInput
+    }
+    validate_input_utf8(data)?
+
+    let st: ScanState = ScanState {
+        cur: JsonCursor.new(data, limits),
+        limits,
+        request_header_count: 0u64,
+        response_header_count: 0u64,
+        query_param_count: 0u64,
+        cookie_count: 0u64,
+        post_entry_count: 0u64,
+        status_2xx: 0u64,
+        status_3xx: 0u64,
+        status_4xx: 0u64,
+        status_5xx: 0u64,
+        status_other: 0u64,
+        total_request_bytes: 0i64,
+        total_response_bytes: 0i64,
+        total_content_bytes: 0i64,
+        total_time_ms: 0.0,
+        max_entry_time_ms: 0.0,
+    }
+
+    skip_ws(mut st.cur, data)
+    if st.cur.pos >= st.cur.end {
+        fail HarError.EmptyInput
+    }
+    if data[st.cur.pos] != 123u8 {
+        fail HarError.MissingLog
+    }
+    enter_object(mut st.cur, data)?
+
+    let saw_log: bool = false
+    let version: Option<HarVersion> = .None
+    let version_h: u64 = 0u64
+    let creator_h: u64 = 0u64
+    let has_creator: bool = false
+    let has_browser: bool = false
+    let pages_count: u64 = 0u64
+    let pages_h: u64 = HAR_FNV_OFFSET
+    let entries_count: u64 = 0u64
+    let entries_h: u64 = HAR_FNV_OFFSET
+    let has_entries: bool = false
+    let log_pos: u64 = 0u64
+
+    let first: bool = true
+    while object_next(mut st.cur, data, first)? {
+        first = false
+        let k: RawSpan = read_key_span(mut st.cur, data)?
+        if span_eq_ascii(data, k, "log") {
+            let b: u8 = peek_byte(mut st.cur, data)?
+            if b != 123u8 {
+                fail HarError.MissingLog
+            }
+            log_pos = st.cur.pos
+            saw_log = true
+            enter_object(mut st.cur, data)?
+            let lf: bool = true
+            while object_next(mut st.cur, data, lf)? {
+                lf = false
+                let lk: RawSpan = read_key_span(mut st.cur, data)?
+                if span_eq_ascii(data, lk, "version") {
+                    let vpos: u64 = st.cur.pos
+                    if try_consume_null(mut st.cur, data)? {
+                        version = .None
+                    } else {
+                        let vsp: RawSpan = scan_string_span(mut st.cur, data)?
+                        if span_eq_ascii(data, vsp, "1.2") {
+                            version = .Some(.V1_2)
+                            version_h = hash_span_fnv1a(data, vsp)
+                        } else if span_eq_ascii(data, vsp, "1.3") {
+                            version = .Some(.V1_3)
+                            version_h = hash_span_fnv1a(data, vsp)
+                        } else {
+                            fail HarError.UnsupportedVersion { found: decode_string_span(data, vsp)?, offset: vpos }
+                        }
+                    }
+                } else if span_eq_ascii(data, lk, "creator") {
+                    creator_h = scan_creator_obj(mut st, data, false)?
+                    has_creator = true
+                } else if span_eq_ascii(data, lk, "browser") {
+                    if try_consume_null(mut st.cur, data)? {
+                        has_browser = false
+                    } else {
+                        let _ = scan_creator_obj(mut st, data, true)?
+                        has_browser = true
+                    }
+                } else if span_eq_ascii(data, lk, "pages") {
+                    if try_consume_null(mut st.cur, data)? {
+                        pages_count = 0u64
+                        pages_h = HAR_FNV_OFFSET
+                    } else {
+                        let (pc, ph) = scan_pages_arr(mut st, data)?
+                        pages_count = pc
+                        pages_h = ph
+                    }
+                } else if span_eq_ascii(data, lk, "entries") {
+                    let (ec, eh) = scan_entries_arr(mut st, data)?
+                    entries_count = ec
+                    entries_h = eh
+                    has_entries = true
+                } else if span_eq_ascii(data, lk, "comment") {
+                    if !try_consume_null(mut st.cur, data)? {
+                        let _ = scan_string_span(mut st.cur, data)?
+                    }
+                } else {
+                    skip_value(mut st.cur, data)?
+                }
+            }
+        } else {
+            skip_value(mut st.cur, data)?
+        }
+    }
+
+    skip_ws(mut st.cur, data)
+    if st.cur.pos < st.cur.end {
+        fail HarError.TrailingData { offset: st.cur.pos }
+    }
+    if !saw_log {
+        fail HarError.MissingLog
+    }
+    let .Some(ver) = version else {
+        fail HarError.MissingVersion
+    }
+    if !has_creator {
+        fail HarError.MissingRequiredField { field: "log.creator", offset: log_pos }
+    }
+    if !has_entries {
+        fail HarError.MissingRequiredField { field: "log.entries", offset: log_pos }
+    }
+
+    let h: u64 = hmix(HAR_FNV_OFFSET, TAG_LOG)
+    h = hmix(h, version_h)
+    h = hmix(h, creator_h)
+    h = hmix(hmix(h, pages_count), pages_h)
+    h = hmix(hmix(h, entries_count), entries_h)
+
+    HarSummary {
+        version: ver,
+        has_browser,
+        page_count: pages_count,
+        entry_count: entries_count,
+        request_header_count: st.request_header_count,
+        response_header_count: st.response_header_count,
+        query_param_count: st.query_param_count,
+        cookie_count: st.cookie_count,
+        post_entry_count: st.post_entry_count,
+        status_2xx: st.status_2xx,
+        status_3xx: st.status_3xx,
+        status_4xx: st.status_4xx,
+        status_5xx: st.status_5xx,
+        status_other: st.status_other,
+        total_request_bytes: st.total_request_bytes,
+        total_response_bytes: st.total_response_bytes,
+        total_content_bytes: st.total_content_bytes,
+        total_time_ms: st.total_time_ms,
+        max_entry_time_ms: st.max_entry_time_ms,
+        digest: h,
+    }
+}
+
+/// Zero-allocation summary scan using default [[HarLimits]].
+pub fn scan_har_summary(data: [u8]) -> HarSummary fails { HarError } {
+    scan_har_summary_with_limits(data, HarLimits.default())?
+}
+
+/// Zero-allocation streaming FNV-1a 64-bit fold over an entire HAR document with custom `limits`.
+///
+/// Proven `@budget(max_heap_allocs: 0)` in the Blood BIR VM; matches [[digest_har]] bit-for-bit.
+pub fn fold_har_stream_with_limits(data: [u8], limits: HarLimits) -> u64 fails { HarError } {
+    scan_har_summary_with_limits(data, limits)?.digest
+}
+
+/// Zero-allocation streaming FNV-1a 64-bit fold over an entire HAR document using default limits.
+pub fn fold_har_stream(data: [u8]) -> u64 fails { HarError } {
+    scan_har_summary_with_limits(data, HarLimits.default())?.digest
+}

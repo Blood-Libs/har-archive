@@ -1,0 +1,1205 @@
+/// Comprehensive unit, integration, round-trip, waterfall-analysis, validation,
+/// and `@budget(max_heap_allocs: 0)` proof tests for `har_archive`.
+namespace har_archive
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan(raw: [u8]) -> HarSummary fails { HarError } {
+    scan_har_summary(raw)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fold(raw: [u8]) -> u64 fails { HarError } {
+    fold_har_stream(raw)?
+}
+
+priv fn rich_sample_har_v12() -> str {
+    r#"{
+      "log": {
+        "version": "1.2",
+        "creator": {
+          "name": "ExampleCapture",
+          "version": "4.2.7",
+          "comment": "automated trace"
+        },
+        "browser": {
+          "name": "ExampleBrowser",
+          "version": "124.0.1"
+        },
+        "pages": [
+          {
+            "startedDateTime": "2026-04-16T12:07:25.125+01:00",
+            "id": "page_0",
+            "title": "Dashboard Overview",
+            "pageTimings": {
+              "onContentLoad": 412.5,
+              "onLoad": 890.25,
+              "comment": "warm cache"
+            },
+            "comment": "initial navigation"
+          },
+          {
+            "startedDateTime": "2026-04-16T12:07:28.000Z",
+            "id": "page_1",
+            "title": "Checkout Flow",
+            "pageTimings": {
+              "onContentLoad": null,
+              "onLoad": 512.0
+            }
+          }
+        ],
+        "entries": [
+          {
+            "pageref": "page_0",
+            "startedDateTime": "2026-04-16T12:07:25.250Z",
+            "time": 72.5,
+            "request": {
+              "method": "GET",
+              "url": "https://api.example.test/v1/items?page=1&tag=fast",
+              "httpVersion": "HTTP/2.0",
+              "cookies": [
+                {
+                  "name": "sid",
+                  "value": "tok_abc123",
+                  "path": "/",
+                  "domain": "api.example.test",
+                  "expires": "2026-05-01T00:00:00Z",
+                  "httpOnly": true,
+                  "secure": true,
+                  "comment": "session"
+                }
+              ],
+              "headers": [
+                { "name": ":method", "value": "GET" },
+                { "name": "Accept", "value": "application/json" },
+                { "name": "User-Agent", "value": "ExampleClient/1.0" }
+              ],
+              "queryString": [
+                { "name": "page", "value": "1" },
+                { "name": "tag", "value": "fast", "comment": "filter" }
+              ],
+              "headersSize": 128,
+              "bodySize": 0
+            },
+            "response": {
+              "status": 200,
+              "statusText": "OK",
+              "httpVersion": "HTTP/2.0",
+              "cookies": [
+                {
+                  "name": "trace",
+                  "value": "tr_99",
+                  "httpOnly": false,
+                  "secure": true
+                }
+              ],
+              "headers": [
+                { "name": "Content-Type", "value": "application/json; charset=utf-8" },
+                { "name": "Cache-Control", "value": "max-age=60" }
+              ],
+              "content": {
+                "size": 320,
+                "compression": 110,
+                "mimeType": "application/json; charset=utf-8",
+                "text": "{\"ok\":true,\"items\":[1,2,3]}",
+                "comment": "decoded"
+              },
+              "redirectURL": "",
+              "headersSize": 210,
+              "bodySize": 210
+            },
+            "cache": {
+              "beforeRequest": {
+                "expires": "2026-04-16T12:10:00Z",
+                "lastAccess": "2026-04-16T12:07:20Z",
+                "eTag": "W/\"item-v1\"",
+                "hitCount": 2
+              },
+              "afterRequest": {
+                "lastAccess": "2026-04-16T12:07:25Z",
+                "eTag": "W/\"item-v2\"",
+                "hitCount": 3
+              }
+            },
+            "timings": {
+              "blocked": 1.25,
+              "dns": 4.5,
+              "connect": 12.0,
+              "send": 0.5,
+              "wait": 45.25,
+              "receive": 9.0,
+              "ssl": 8.0
+            },
+            "serverIPAddress": "198.51.100.10",
+            "connection": "52492",
+            "comment": "primary fetch",
+            "_resourceType": "fetch",
+            "_priority": "High",
+            "_initiator": { "type": "script", "stack": { "callFrames": [] } }
+          },
+          {
+            "pageref": "page_1",
+            "startedDateTime": "2026-04-16T12:07:28.100Z",
+            "time": 135.75,
+            "request": {
+              "method": "POST",
+              "url": "https://checkout.example.test:8443/v1/orders",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [
+                { "name": "Content-Type", "value": "application/x-www-form-urlencoded" }
+              ],
+              "queryString": [],
+              "postData": {
+                "mimeType": "application/x-www-form-urlencoded",
+                "text": "sku=widget&qty=2",
+                "params": [
+                  { "name": "sku", "value": "widget" },
+                  { "name": "qty", "value": "2", "contentType": "text/plain" },
+                  { "name": "receipt", "fileName": "receipt.txt", "contentType": "text/plain" }
+                ]
+              },
+              "headersSize": 190,
+              "bodySize": 16
+            },
+            "response": {
+              "status": 201,
+              "statusText": "Created",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [
+                { "name": "Location", "value": "/v1/orders/42" }
+              ],
+              "content": {
+                "size": 64,
+                "mimeType": "application/json",
+                "text": "eyJpZCI6NDJ9",
+                "encoding": "base64"
+              },
+              "headersSize": 140,
+              "bodySize": 64
+            },
+            "cache": {},
+            "timings": {
+              "blocked": -1.0,
+              "dns": -1.0,
+              "connect": -1.0,
+              "send": 1.75,
+              "wait": 120.0,
+              "receive": 14.0,
+              "ssl": null
+            },
+            "serverIPAddress": "203.0.113.42"
+          }
+        ],
+        "comment": "session export"
+      }
+    }"#
+}
+
+test "parse_minimal_har_v12" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "example", "version": "1.0" },
+        "entries": []
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    assert har.version() == .V1_2
+    assert har.log.creator.name == "example"
+    assert har.log.creator.version == "1.0"
+    assert har.log.browser is .None
+    assert har.log.pages is .None
+    assert har.log.entries.is_empty()
+    assert validate_har(har).passed()
+}
+
+test "parse_har_v13_with_compression_and_encoding" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.3",
+        "creator": { "name": "trace-tool", "version": "2.0" },
+        "entries": [
+          {
+            "startedDateTime": "2026-04-16T10:00:00Z",
+            "time": 12.5,
+            "request": {
+              "method": "PUT",
+              "url": "https://api.example.test/upload",
+              "httpVersion": "HTTP/2.0",
+              "cookies": [],
+              "headers": [],
+              "queryString": [],
+              "postData": {
+                "mimeType": "application/octet-stream",
+                "text": "AQID",
+                "encoding": "base64",
+                "params": [
+                  { "name": "blob", "value": "AQID", "encoding": "base64" }
+                ]
+              },
+              "headersSize": 80,
+              "bodySize": 3,
+              "headersCompression": 24
+            },
+            "response": {
+              "status": 204,
+              "statusText": "No Content",
+              "httpVersion": "HTTP/2.0",
+              "cookies": [],
+              "headers": [],
+              "content": { "size": 0 },
+              "headersSize": 40,
+              "bodySize": 0,
+              "headersCompression": 12
+            },
+            "cache": {},
+            "timings": { "send": 1.0, "wait": 10.5, "receive": 1.0 }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    assert har.version() == .V1_3
+    let .Some(e0) = har.log.entries.get_view(0u64) else { assert false }
+    assert e0.request.headers_compression == .Some(24i64)
+    assert e0.response.headers_compression == .Some(12i64)
+    let .Some(pd) = e0.request.post_data else { assert false }
+    assert pd.encoding == .Some("base64")
+    let .Some(ps) = pd.params else { assert false }
+    assert ps[0u64].encoding == .Some("base64")
+
+    // Round-trip preserves v1.3 fields losslessly
+    let rt: Har = parse_str(to_json(har))?
+    assert rt == har
+}
+
+test "parse_rich_har_v12_all_fields_and_devtools_extensions" {
+    let input: str = rich_sample_har_v12()
+    let har: Har = parse_str(input)?
+    assert har.version() == .V1_2
+    assert har.log.creator.name == "ExampleCapture"
+    assert har.log.creator.comment == .Some("automated trace")
+    let .Some(br) = har.log.browser else { assert false }
+    assert br.name == "ExampleBrowser"
+    assert br.version == "124.0.1"
+    let .Some(pages) = har.log.pages else { assert false }
+    assert pages.len() == 2u64
+    assert pages[0u64].page_timings.on_content_load == .Some(412.5)
+    assert pages[0u64].page_timings.on_load == .Some(890.25)
+    assert pages[1u64].page_timings.on_content_load is .None
+    assert pages[1u64].page_timings.on_load == .Some(512.0)
+
+    assert har.log.entries.len() == 2u64
+    let .Some(e0) = har.log.entries.get_view(0u64) else { assert false }
+    assert e0.pageref == .Some("page_0")
+    assert e0.time == 72.5
+    assert e0.request.method == "GET"
+    assert e0.request.headers.len() == 3u64
+    assert e0.request.query_string.len() == 2u64
+    assert e0.request.cookies.len() == 1u64
+    assert e0.request.cookies[0u64].http_only == .Some(true)
+    assert e0.request.cookies[0u64].secure == .Some(true)
+    assert e0.response.status == 200i64
+    assert e0.response.content.size == 320i64
+    assert e0.response.content.compression == .Some(110i64)
+    assert e0.response.redirect_url == .Some("")
+    assert e0.cache.before_request is .Some(_)
+    assert e0.cache.after_request is .Some(_)
+    assert e0.timings.ssl == .Some(8.0)
+
+    let .Some(e1) = har.log.entries.get_view(1u64) else { assert false }
+    assert e1.request.post_data is .Some(_)
+    assert e1.timings.blocked == .Some(-1.0)
+    assert e1.timings.ssl is .None
+    assert e1.response.content.encoding == .Some("base64")
+    assert validate_har(har).passed()
+}
+
+test "defaults_omitted_vs_explicit_null_timings_and_sizes" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "test", "version": "1.0" },
+        "pages": [
+          {
+            "startedDateTime": "2026-04-16T00:00:00Z",
+            "id": "p1",
+            "title": "Defaults",
+            "pageTimings": {}
+          }
+        ],
+        "entries": [
+          {
+            "startedDateTime": "2026-04-16T00:00:01Z",
+            "time": 10.0,
+            "request": {
+              "method": "HEAD",
+              "url": "https://example.test/ping",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [],
+              "queryString": [],
+              "headersSize": null
+            },
+            "response": {
+              "status": 200,
+              "statusText": "OK",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [],
+              "content": {}
+            },
+            "cache": {},
+            "timings": {
+              "blocked": null,
+              "send": 1.0,
+              "wait": 8.0,
+              "receive": 1.0
+            }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    let .Some(pages) = har.log.pages else { assert false }
+    assert pages[0u64].page_timings.on_content_load == .Some(-1.0)
+    assert pages[0u64].page_timings.on_load == .Some(-1.0)
+
+    let .Some(e0) = har.log.entries.get_view(0u64) else { assert false }
+    assert e0.request.headers_size == -1i64
+    assert e0.request.body_size == -1i64
+    assert e0.response.headers_size == -1i64
+    assert e0.response.body_size == -1i64
+    assert e0.response.content.size == -1i64
+    assert e0.timings.blocked is .None
+    assert e0.timings.dns == .Some(-1.0)
+    assert e0.timings.connect == .Some(-1.0)
+    assert e0.timings.ssl == .Some(-1.0)
+
+    // Round-trip preserves None vs Some(-1.0) distinction
+    let rt: Har = parse_str(to_json(har))?
+    assert rt == har
+    assert rt.log.entries[0u64].timings.blocked is .None
+    assert rt.log.entries[0u64].timings.dns == .Some(-1.0)
+}
+
+test "key_order_independence_parser_and_zero_alloc_digest" {
+    let a: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "DevTools", "version": "1.0" },
+        "pages": [
+          {
+            "startedDateTime": "2026-04-16T00:00:00Z",
+            "id": "p0",
+            "title": "Home",
+            "pageTimings": { "onContentLoad": 100.0, "onLoad": 200.0 }
+          }
+        ],
+        "entries": [
+          {
+            "pageref": "p0",
+            "startedDateTime": "2026-04-16T00:00:00.500Z",
+            "time": 25.5,
+            "request": {
+              "method": "GET",
+              "url": "https://example.test/a",
+              "httpVersion": "HTTP/2.0",
+              "cookies": [{ "name": "c", "value": "1" }],
+              "headers": [{ "name": "Accept", "value": "*/*" }],
+              "queryString": [{ "name": "q", "value": "hi" }],
+              "headersSize": 40,
+              "bodySize": 0
+            },
+            "response": {
+              "status": 200,
+              "statusText": "OK",
+              "httpVersion": "HTTP/2.0",
+              "cookies": [],
+              "headers": [{ "name": "Server", "value": "edge" }],
+              "content": { "size": 5, "mimeType": "text/plain", "text": "hello" },
+              "headersSize": 60,
+              "bodySize": 5
+            },
+            "cache": {},
+            "timings": { "blocked": 1.0, "dns": 2.0, "connect": 3.0, "send": 0.5, "wait": 15.0, "receive": 4.0, "ssl": 1.5 }
+          }
+        ]
+      }
+    }
+    """
+    let b: str = """
+    {
+      "extraTopLevel": [1, true, null, { "k": "v" }],
+      "log": {
+        "entries": [
+          {
+            "timings": { "ssl": 1.5, "receive": 4.0, "wait": 15.0, "send": 0.5, "connect": 3.0, "dns": 2.0, "blocked": 1.0 },
+            "cache": {},
+            "response": {
+              "bodySize": 5,
+              "headersSize": 60,
+              "content": { "text": "hello", "mimeType": "text/plain", "size": 5 },
+              "headers": [{ "value": "edge", "name": "Server" }],
+              "cookies": [],
+              "httpVersion": "HTTP/2.0",
+              "statusText": "OK",
+              "status": 200
+            },
+            "request": {
+              "bodySize": 0,
+              "headersSize": 40,
+              "queryString": [{ "value": "hi", "name": "q" }],
+              "headers": [{ "value": "*/*", "name": "Accept" }],
+              "cookies": [{ "value": "1", "name": "c" }],
+              "httpVersion": "HTTP/2.0",
+              "url": "https://example.test/a",
+              "method": "GET"
+            },
+            "time": 25.5,
+            "startedDateTime": "2026-04-16T00:00:00.500Z",
+            "pageref": "p0"
+          }
+        ],
+        "pages": [
+          {
+            "pageTimings": { "onLoad": 200.0, "onContentLoad": 100.0 },
+            "title": "Home",
+            "id": "p0",
+            "startedDateTime": "2026-04-16T00:00:00Z"
+          }
+        ],
+        "creator": { "version": "1.0", "name": "DevTools" },
+        "version": "1.2"
+      }
+    }
+    """
+    let ha: Har = parse_str(a)?
+    let hb: Har = parse_str(b)?
+    assert ha == hb
+
+    let raw_a: [u8] = a
+    let raw_b: [u8] = b
+    let da: u64 = zero_alloc_fold(raw_a)?
+    let db: u64 = zero_alloc_fold(raw_b)?
+    assert da == db
+    assert da == digest_har(ha)
+}
+
+test "unicode_escapes_surrogates_and_escaped_keys" {
+    let input: str = r#"{
+      "l\u006fg": {
+        "ver\u0073ion": "1.2",
+        "creator": { "name": "Caf\u00e9 \uD83D\uDE80 \"Pro\"", "version": "1.0\\b\\n\\t" },
+        "entries": [
+          {
+            "startedDateTime": "2026-04-16T00:00:00Z",
+            "time": 1.0,
+            "request": {
+              "method": "GET",
+              "url": "https://example.test/search?q=caf\u00e9",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [{ "name": "X-Note", "value": "line1\nline2\t\"quoted\"\\slash\/end" }],
+              "queryString": [{ "name": "q", "value": "caf\u00e9\uD83D\uDE80" }],
+              "headersSize": 50,
+              "bodySize": 0
+            },
+            "response": {
+              "status": 200,
+              "statusText": "OK",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [],
+              "content": { "size": 10, "mimeType": "text/plain", "text": "\b\f\n\r\t\u0001\u001f" },
+              "headersSize": 20,
+              "bodySize": 10
+            },
+            "cache": {},
+            "timings": { "send": 0.25, "wait": 0.5, "receive": 0.25 }
+          }
+        ]
+      }
+    }"#
+    let har: Har = parse_str(input)?
+    assert har.log.creator.name == "Café 🚀 \"Pro\""
+    assert har.log.entries[0u64].request.query_string[0u64].value == "café🚀"
+
+    // Zero-alloc stream digest must decode escapes identically to DOM digest!
+    let raw: [u8] = input
+    let stream_d: u64 = zero_alloc_fold(raw)?
+    assert stream_d == digest_har(har)
+
+    // Canonical writer round-trip escapes control chars & quotes cleanly
+    let out: str = to_json(har)
+    let reparsed: Har = parse_str(out)?
+    assert reparsed == har
+    assert zero_alloc_fold(out)? == stream_d
+}
+
+test "zero_alloc_budget_proof_on_rich_har" {
+    let input: str = rich_sample_har_v12()
+    let raw: [u8] = input
+    let summary: HarSummary = zero_alloc_scan(raw)?
+    let fold_d: u64 = zero_alloc_fold(raw)?
+
+    assert summary.version == .V1_2
+    assert summary.has_browser
+    assert summary.page_count == 2u64
+    assert summary.entry_count == 2u64
+    assert summary.request_header_count == 4u64
+    assert summary.response_header_count == 3u64
+    assert summary.query_param_count == 2u64
+    assert summary.cookie_count == 2u64
+    assert summary.post_entry_count == 1u64
+    assert summary.status_2xx == 2u64
+    assert summary.status_3xx == 0u64
+    assert summary.status_4xx == 0u64
+    assert summary.status_5xx == 0u64
+    assert summary.total_request_bytes == 334i64
+    assert summary.total_response_bytes == 624i64
+    assert summary.total_content_bytes == 384i64
+    assert summary.total_time_ms == 208.25
+    assert summary.max_entry_time_ms == 135.75
+    assert summary.digest == fold_d
+
+    let har: Har = parse_bytes(raw)?
+    assert digest_har(har) == fold_d
+}
+
+test "writer_compact_pretty_and_into_round_trip" {
+    let har: Har = parse_str(rich_sample_har_v12())?
+    let compact: str = to_json(har)
+    let pretty: str = to_json_pretty(har)
+    let pretty4: str = to_json_pretty_with(har, 4u64)
+
+    assert !compact.contains("\n")
+    assert pretty.contains("\n  \"log\": {")
+    assert pretty4.contains("\n    \"log\": {")
+
+    assert parse_str(compact)? == har
+    assert parse_str(pretty)? == har
+    assert parse_str(pretty4)? == har
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_json_into(har, false, 0u64, mut buf)
+    assert parse_bytes(buf.view_of())? == har
+
+    let w: HarWriter = HarWriter.new()
+    w.write_har(har)
+    let bytes: Vec<u8> = w.into_bytes()
+    assert parse_bytes(bytes)? == har
+}
+
+test "reject_empty_and_whitespace_input" {
+    assert (try parse_bytes([])) is .Err(HarError.EmptyInput)
+    assert (try parse_str("   \n\t  ")) is .Err(HarError.EmptyInput)
+    assert (try scan_har_summary([])) is .Err(HarError.EmptyInput)
+}
+
+test "reject_missing_log_and_non_object_root" {
+    assert (try parse_str("{}")) is .Err(HarError.MissingLog)
+    assert (try parse_str("[]")) is .Err(HarError.MissingLog)
+    assert (try parse_str("{\"log\": 123}")) is .Err(HarError.MissingLog)
+    assert (try parse_str("{\"log\": null}")) is .Err(HarError.MissingLog)
+    assert (try scan_har_summary("{\"other\": true}")) is .Err(HarError.MissingLog)
+}
+
+test "reject_missing_and_unsupported_version" {
+    let no_ver: str = r#"{"log":{"creator":{"name":"a","version":"1"},"entries":[]}}"#
+    assert (try parse_str(no_ver)) is .Err(HarError.MissingVersion)
+    assert (try scan_har_summary(no_ver)) is .Err(HarError.MissingVersion)
+
+    let bad_ver: str = r#"{"log":{"version":"1.4","creator":{"name":"a","version":"1"},"entries":[]}}"#
+    match try parse_str(bad_ver) {
+        .Err(HarError.UnsupportedVersion { found, .. }) => assert found == "1.4",
+        _ => assert false,
+    }
+    match try scan_har_summary(bad_ver) {
+        .Err(HarError.UnsupportedVersion { found, .. }) => assert found == "1.4",
+        _ => assert false,
+    }
+}
+
+test "reject_missing_required_fields" {
+    let no_creator: str = r#"{"log":{"version":"1.2","entries":[]}}"#
+    assert (try parse_str(no_creator)) is .Err(HarError.MissingRequiredField { .. })
+
+    let no_entries: str = r#"{"log":{"version":"1.2","creator":{"name":"x","version":"1"}}}"#
+    assert (try parse_str(no_entries)) is .Err(HarError.MissingRequiredField { .. })
+
+    let no_send: str = r#"{"log":{"version":"1.2","creator":{"name":"x","version":"1"},"entries":[{
+      "startedDateTime":"2026-04-16T00:00:00Z","time":1.0,
+      "request":{"method":"GET","url":"https://e.test/","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[]},
+      "response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"content":{"size":0}},
+      "cache":{},
+      "timings":{"wait":1.0,"receive":0.0}
+    }]}}"#
+    assert (try parse_str(no_send)) is .Err(HarError.MissingRequiredField { .. })
+    assert (try scan_har_summary(no_send)) is .Err(HarError.MissingRequiredField { .. })
+}
+
+test "reject_invalid_json_escapes_surrogates_and_utf8" {
+    // Unescaped control char (raw LF 0x0A) inside a JSON string
+    let bad_ctrl_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_ctrl_buf.push_str(r#"{"log":{"version":"1.2","creator":{"name":"a"#)
+    bad_ctrl_buf.push_byte(10u8)
+    bad_ctrl_buf.push_str(r#"b","version":"1"},"entries":[]}}"#)
+    assert (try parse_bytes(bad_ctrl_buf.view_of())) is .Err(HarError.InvalidEscape { .. })
+    assert (try scan_har_summary(bad_ctrl_buf.view_of())) is .Err(HarError.InvalidEscape { .. })
+
+    // Invalid UTF-8 byte sequence
+    let bad_utf8: [u8; 4] = [123u8, 0xFFu8, 0xFEu8, 125u8]
+    assert (try parse_bytes(bad_utf8)) is .Err(HarError.InvalidUtf8 { .. })
+    assert (try scan_har_summary(bad_utf8)) is .Err(HarError.InvalidUtf8 { .. })
+
+    // Unpaired high surrogate
+    let bad_hi: str = r#"{"log":{"version":"1.2","creator":{"name":"\uD83D","version":"1"},"entries":[]}}"#
+    assert (try parse_str(bad_hi)) is .Err(HarError.InvalidEscape { .. })
+
+    // Unpaired low surrogate
+    let bad_lo: str = r#"{"log":{"version":"1.2","creator":{"name":"\uDE80","version":"1"},"entries":[]}}"#
+    assert (try parse_str(bad_lo)) is .Err(HarError.InvalidEscape { .. })
+
+    // Unknown escape sequence
+    let bad_esc: str = r#"{"log":{"version":"1.2","creator":{"name":"\q","version":"1"},"entries":[]}}"#
+    assert (try parse_str(bad_esc)) is .Err(HarError.InvalidEscape { .. })
+}
+
+test "reject_invalid_numbers_trailing_data_and_truncation" {
+    // Leading zero in JSON number
+    let lead_zero: str = r#"{"log":{"version":"1.2","creator":{"name":"a","version":"1"},"entries":[{"startedDateTime":"2026-04-16T00:00:00Z","time":01,"request":{"method":"GET","url":"https://e.test","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[]},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"content":{"size":0}},"cache":{},"timings":{"send":0,"wait":0,"receive":0}}]}}"#
+    assert (try parse_str(lead_zero)) is .Err(HarError.InvalidNumber { .. })
+
+    // Float where i64 required (status)
+    let float_status: str = r#"{"log":{"version":"1.2","creator":{"name":"a","version":"1"},"entries":[{"startedDateTime":"2026-04-16T00:00:00Z","time":1.0,"request":{"method":"GET","url":"https://e.test","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[]},"response":{"status":200.5,"statusText":"OK","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"content":{"size":0}},"cache":{},"timings":{"send":0,"wait":0,"receive":0}}]}}"#
+    assert (try parse_str(float_status)) is .Err(HarError.InvalidNumber { .. })
+
+    // Overflow f64 to infinity
+    let inf_time: str = r#"{"log":{"version":"1.2","creator":{"name":"a","version":"1"},"entries":[{"startedDateTime":"2026-04-16T00:00:00Z","time":1e500,"request":{"method":"GET","url":"https://e.test","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[]},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"content":{"size":0}},"cache":{},"timings":{"send":0,"wait":0,"receive":0}}]}}"#
+    assert (try parse_str(inf_time)) is .Err(HarError.InvalidNumber { .. })
+
+    // Trailing garbage
+    let trailing: str = r#"{"log":{"version":"1.2","creator":{"name":"a","version":"1"},"entries":[]}} extra"#
+    assert (try parse_str(trailing)) is .Err(HarError.TrailingData { .. })
+    assert (try scan_har_summary(trailing)) is .Err(HarError.TrailingData { .. })
+
+    // Truncated JSON
+    assert (try parse_str("{\"log\":{\"version\":\"1.2\"")) is .Err(HarError.UnexpectedEof { .. })
+}
+
+test "enforce_har_limits_depth_entries_pages_and_strings" {
+    let input: str = rich_sample_har_v12()
+
+    let lim_entries: HarLimits = HarLimits {
+        max_depth: 64u64,
+        max_entries: 1u64,
+        max_pages: 10u64,
+        max_array_items: 100u64,
+        max_string_bytes: 1024u64,
+    }
+    assert (try parse_str_with_limits(input, lim_entries)) is .Err(HarError.ArrayLimitExceeded { .. })
+    assert (try scan_har_summary_with_limits(input, lim_entries)) is .Err(HarError.ArrayLimitExceeded { .. })
+
+    let lim_pages: HarLimits = HarLimits {
+        max_depth: 64u64,
+        max_entries: 10u64,
+        max_pages: 1u64,
+        max_array_items: 100u64,
+        max_string_bytes: 1024u64,
+    }
+    assert (try parse_str_with_limits(input, lim_pages)) is .Err(HarError.ArrayLimitExceeded { .. })
+
+    let lim_str: HarLimits = HarLimits {
+        max_depth: 64u64,
+        max_entries: 10u64,
+        max_pages: 10u64,
+        max_array_items: 100u64,
+        max_string_bytes: 12u64,
+    }
+    assert (try parse_str_with_limits(input, lim_str)) is .Err(HarError.StringLimitExceeded { .. })
+
+    let lim_depth: HarLimits = HarLimits {
+        max_depth: 3u64,
+        max_entries: 10u64,
+        max_pages: 10u64,
+        max_array_items: 100u64,
+        max_string_bytes: 1024u64,
+    }
+    assert (try parse_str_with_limits(input, lim_depth)) is .Err(HarError.DepthLimitExceeded { .. })
+    assert (try scan_har_summary_with_limits(input, lim_depth)) is .Err(HarError.DepthLimitExceeded { .. })
+}
+
+test "i64_extreme_bounds_and_negative_zero_canonical_bits" {
+    assert f64_canon_bits(0.0) == 0u64
+    assert f64_canon_bits(-0.0) == 0u64
+    assert f64_canon_bits(-1.0) == (-1.0f64).to_bits()
+
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "edge", "version": "1.0" },
+        "entries": [
+          {
+            "startedDateTime": "2026-04-16T00:00:00Z",
+            "time": -0.0,
+            "request": {
+              "method": "GET",
+              "url": "https://example.test/bounds",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [],
+              "queryString": [],
+              "headersSize": 9223372036854775807,
+              "bodySize": -9223372036854775808
+            },
+            "response": {
+              "status": 200,
+              "statusText": "OK",
+              "httpVersion": "HTTP/1.1",
+              "cookies": [],
+              "headers": [],
+              "content": { "size": 0 }
+            },
+            "cache": {},
+            "timings": { "send": 0.0, "wait": -0.0, "receive": 0.0 }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    assert har.log.entries[0u64].request.headers_size == std.i64.MAX
+    assert har.log.entries[0u64].request.body_size == std.i64.MIN
+    assert zero_alloc_fold(input)? == digest_har(har)
+
+    // Overflow past i64::MAX must fail
+    let ovf: str = r#"{"log":{"version":"1.2","creator":{"name":"e","version":"1"},"entries":[{"startedDateTime":"2026-04-16T00:00:00Z","time":1.0,"request":{"method":"GET","url":"https://e.test","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[],"headersSize":9223372036854775808},"response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"content":{"size":0}},"cache":{},"timings":{"send":0,"wait":0,"receive":0}}]}}"#
+    assert (try parse_str(ovf)) is .Err(HarError.InvalidNumber { .. })
+}
+
+test "header_case_insensitive_lookup_and_timings_total_active" {
+    let har: Har = parse_str(rich_sample_har_v12())?
+    let .Some(e0) = har.log.entries.get_view(0u64) else { assert false }
+    assert e0.request.header_value("accept") == .Some("application/json")
+    assert e0.request.header_value("USER-AGENT") == .Some("ExampleClient/1.0")
+    assert e0.request.header_value("X-Missing") is .None
+    assert e0.response.header_value("content-type") == .Some("application/json; charset=utf-8")
+    assert e0.response.header_value("CACHE-CONTROL") == .Some("max-age=60")
+
+    // connect=12.0 already includes ssl=8.0 per HAR 1.2: 1.25 + 4.5 + 12.0 + 0.5 + 45.25 + 9.0 = 72.5
+    assert e0.timings.total_active_ms() == 72.5
+
+    // When connect < 0, ssl > 0 is included
+    let t2: Timings = Timings {
+        blocked: .Some(-1.0),
+        dns: .Some(2.0),
+        connect: .Some(-1.0),
+        send: 1.0,
+        wait: 10.0,
+        receive: 2.0,
+        ssl: .Some(5.0),
+        comment: .None,
+    }
+    assert t2.total_active_ms() == 20.0
+}
+
+test "extract_url_host_variants" {
+    assert extract_url_host("https://API.Example.Test:8443/v1/items?x=1#top") == "api.example.test"
+    assert extract_url_host("http://user:pass@Sub.Domain.Test/path") == "sub.domain.test"
+    assert extract_url_host("http://[2001:DB8::1]:8080/health") == "[2001:db8::1]"
+    assert extract_url_host("https://plain.example.test") == "plain.example.test"
+    assert extract_url_host("") == ""
+}
+
+test "analyze_waterfall_status_percentiles_and_domains" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "bench", "version": "1.0" },
+        "pages": [
+          { "startedDateTime": "2026-04-16T00:00:00Z", "id": "p0", "title": "P0", "pageTimings": { "onContentLoad": 100.0, "onLoad": 300.0 } }
+        ],
+        "entries": [
+          {
+            "pageref": "p0", "startedDateTime": "2026-04-16T00:00:00Z", "time": 10.0,
+            "request": { "method": "GET", "url": "https://cdn.example.test/a.js", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "queryString": [], "headersSize": 50, "bodySize": 0 },
+            "response": { "status": 200, "statusText": "OK", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "content": { "size": 1000, "compression": 400 }, "headersSize": 100, "bodySize": 600 },
+            "cache": {}, "timings": { "blocked": 1.0, "dns": 2.0, "connect": 3.0, "ssl": 2.0, "send": 0.5, "wait": 2.5, "receive": 1.0 }
+          },
+          {
+            "pageref": "p0", "startedDateTime": "2026-04-16T00:00:01Z", "time": 20.0,
+            "request": { "method": "GET", "url": "https://cdn.example.test/b.css", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "queryString": [], "headersSize": 50, "bodySize": 0 },
+            "response": { "status": 304, "statusText": "Not Modified", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "content": { "size": 500 }, "headersSize": 80, "bodySize": 0 },
+            "cache": {}, "timings": { "blocked": -1.0, "dns": -1.0, "connect": -1.0, "ssl": -1.0, "send": 1.0, "wait": 18.0, "receive": 1.0 }
+          },
+          {
+            "pageref": "p0", "startedDateTime": "2026-04-16T00:00:02Z", "time": 50.0,
+            "request": { "method": "POST", "url": "https://api.example.test/login", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "queryString": [], "headersSize": 120, "bodySize": 80 },
+            "response": { "status": 401, "statusText": "Unauthorized", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "content": { "size": 40 }, "headersSize": 90, "bodySize": 40 },
+            "cache": {}, "timings": { "send": 2.0, "wait": 45.0, "receive": 3.0 }
+          },
+          {
+            "pageref": "p0", "startedDateTime": "2026-04-16T00:00:03Z", "time": 100.0,
+            "request": { "method": "GET", "url": "https://api.example.test/report", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "queryString": [], "headersSize": 100, "bodySize": 0 },
+            "response": { "status": 503, "statusText": "Service Unavailable", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "content": { "size": 60 }, "headersSize": 90, "bodySize": 60 },
+            "cache": {}, "timings": { "send": 1.0, "wait": 95.0, "receive": 4.0 }
+          },
+          {
+            "pageref": "p0", "startedDateTime": "2026-04-16T00:00:04Z", "time": 200.0,
+            "request": { "method": "GET", "url": "https://CDN.EXAMPLE.TEST/hero.webp", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "queryString": [], "headersSize": 60, "bodySize": 0 },
+            "response": { "status": 200, "statusText": "OK", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "content": { "size": 4000 }, "headersSize": 100, "bodySize": 4000 },
+            "cache": {}, "timings": { "send": 0.5, "wait": 20.5, "receive": 179.0 }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    let rep: WaterfallReport = analyze_waterfall(har)
+    assert rep.page_count == 1u64
+    assert rep.total_requests == 5u64
+    assert rep.total_request_bytes == 460i64
+    assert rep.total_response_bytes == 5160i64
+    assert rep.total_content_bytes == 5600i64
+    assert rep.total_compressed_saved_bytes == 400i64
+    assert rep.cached_entries == 1u64
+
+    assert rep.status.s2xx == 2u64
+    assert rep.status.s3xx == 1u64
+    assert rep.status.s4xx == 1u64
+    assert rep.status.s5xx == 1u64
+    assert rep.status.s1xx == 0u64
+    assert rep.status.other == 0u64
+
+    assert rep.timings.total_blocked_ms == 1.0
+    assert rep.timings.total_dns_ms == 2.0
+    assert rep.timings.total_connect_ms == 3.0
+    assert rep.timings.total_ssl_ms == 2.0
+    assert rep.timings.total_send_ms == 5.0
+    assert rep.timings.total_wait_ms == 181.0
+    assert rep.timings.total_receive_ms == 188.0
+    assert rep.timings.total_time_ms == 380.0
+
+    // Sorted latencies: [10, 20, 50, 100, 200]
+    assert rep.latency.min_ms == 10.0
+    assert rep.latency.p50_ms == 50.0
+    assert rep.latency.p90_ms == 200.0
+    assert rep.latency.p99_ms == 200.0
+    assert rep.latency.max_ms == 200.0
+    assert rep.latency.mean_ms == 76.0
+
+    // Domains sorted by request_count desc: cdn.example.test (3), api.example.test (2)
+    assert rep.domains.len() == 2u64
+    assert rep.domains[0u64].domain == "cdn.example.test"
+    assert rep.domains[0u64].request_count == 3u64
+    assert rep.domains[0u64].error_count == 0u64
+    assert rep.domains[1u64].domain == "api.example.test"
+    assert rep.domains[1u64].request_count == 2u64
+    assert rep.domains[1u64].error_count == 2u64
+
+    let top2: Vec<u64> = slowest_entries(har, 2u64)
+    assert top2 == [4u64, 3u64]
+}
+
+test "analyze_empty_har_waterfall" {
+    let har: Har = Har.new(Creator.new("empty", "0.1"))
+    let rep: WaterfallReport = analyze_waterfall(har)
+    assert rep.total_requests == 0u64
+    assert rep.latency.mean_ms == 0.0
+    assert rep.domains.is_empty()
+    assert slowest_entries(har, 5u64).is_empty()
+}
+
+test "validate_har_detects_semantic_errors_and_warnings" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "", "version": "" },
+        "pages": [
+          { "startedDateTime": "not-a-date", "id": "dup", "title": "A", "pageTimings": {} },
+          { "startedDateTime": "2026-04-16T00:00:00Z", "id": "dup", "title": "B", "pageTimings": {} }
+        ],
+        "entries": [
+          {
+            "pageref": "missing_page",
+            "startedDateTime": "bad-ts",
+            "time": -5.0,
+            "request": { "method": "", "url": "", "httpVersion": "", "cookies": [], "headers": [], "queryString": [] },
+            "response": { "status": 0, "statusText": "", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "content": { "size": -5 } },
+            "cache": {},
+            "timings": { "connect": 5.0, "ssl": 10.0, "send": -2.0, "wait": 0.0, "receive": 0.0 }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    let rep: ValidationReport = validate_har(har)
+    assert !rep.passed()
+    assert rep.has_errors()
+    assert rep.error_count() >= 9u64
+    assert rep.warning_count() >= 3u64
+}
+
+test "iso8601_timestamp_validation_cases" {
+    assert is_valid_iso8601_timestamp("2026-04-16T12:07:25Z")
+    assert is_valid_iso8601_timestamp("2026-04-16T12:07:25.123456+01:00")
+    assert is_valid_iso8601_timestamp("2026-04-16T12:07:25.5-03:00")
+    assert !is_valid_iso8601_timestamp("2026-13-16T12:07:25Z")
+    assert !is_valid_iso8601_timestamp("2026-04-16T25:00:00Z")
+    assert !is_valid_iso8601_timestamp("2026-04-16 12:07:25Z")
+    assert !is_valid_iso8601_timestamp("2026-04-16T12:07:25")
+    assert !is_valid_iso8601_timestamp("2026-04-16T12:07:25.Z")
+}
+
+test "builder_constructors_and_round_trip" {
+    let har: Har = Har.with_version(.V1_2, Creator.new("Builder", "0.1.0"))
+    let pages: Vec<Page> = [
+        Page.new("p1", "Landing", "2026-04-16T08:00:00Z", PageTimings.new(.Some(120.5), .Some(250.25))),
+    ]
+    har.log.pages = .Some(move pages)
+
+    let req: Request = Request.new("POST", "https://api.example.test/v1/submit", "HTTP/2.0")
+    req.headers.push(Header.new("Content-Type", "application/json"))
+    req.query_string.push(QueryString.new("dryRun", "false"))
+    req.cookies.push(Cookie.new("csrf", "xyz"))
+    req.post_data = .Some(PostData.with_text("application/json", "{\"x\":1}"))
+    req.headers_size = 95i64
+    req.body_size = 7i64
+
+    let ct: Content = Content.new(12i64, .Some("application/json"), .Some("{\"ok\":true}"))
+    let res: Response = Response.new(200i64, "OK", "HTTP/2.0", move ct)
+    res.headers.push(Header.new("X-Request-Id", "req-001"))
+    res.headers_size = 75i64
+    res.body_size = 12i64
+
+    let ca: Cache = Cache.empty()
+    ca.after_request = .Some(CacheState.new("2026-04-16T08:00:01Z", "\"v1\"", 1i64))
+
+    har.log.entries.push(Entry {
+        pageref: .Some("p1"),
+        started_date_time: "2026-04-16T08:00:00.125Z",
+        time: 33.75,
+        request: move req,
+        response: move res,
+        cache: move ca,
+        timings: Timings.new(1.25, 30.0, 2.5),
+        server_ip_address: .Some("192.0.2.1"),
+        connection: .Some("101"),
+        comment: .None,
+    })
+
+    assert validate_har(har).passed()
+    let json: str = to_json(har)
+    let reparsed: Har = parse_str(json)?
+    assert reparsed == har
+    assert zero_alloc_fold(json)? == digest_har(har)
+}
+
+test "har_version_helpers" {
+    assert HarVersion.from_str("1.2") == .Some(.V1_2)
+    assert HarVersion.from_str("1.3") == .Some(.V1_3)
+    assert HarVersion.from_str("1.1") is .None
+    assert HarVersion.V1_2.as_str() == "1.2"
+    assert HarVersion.V1_3.as_str() == "1.3"
+    assert HarVersion.V1_2.code() == 1u8
+    assert HarVersion.V1_3.code() == 2u8
+}
+
+test "post_data_with_params_constructor_and_stream_count" {
+    let params: Vec<PostParam> = [
+        PostParam.new("field_a", .Some("alpha")),
+        PostParam.new("field_b", .None),
+    ]
+    let pd: PostData = PostData.with_params("multipart/form-data", move params)
+    let har: Har = Har.new(Creator.new("FormBot", "1.0"))
+    let req: Request = Request.new("POST", "https://forms.example.test/upload", "HTTP/1.1")
+    req.post_data = .Some(move pd)
+    let res: Response = Response.new(200i64, "OK", "HTTP/1.1", Content.default())
+    har.log.entries.push(Entry {
+        pageref: .None,
+        started_date_time: "2026-04-16T09:00:00Z",
+        time: 5.0,
+        request: move req,
+        response: move res,
+        cache: Cache.empty(),
+        timings: Timings.new(1.0, 3.0, 1.0),
+        server_ip_address: .None,
+        connection: .None,
+        comment: .None,
+    })
+    let json: str = to_json(har)
+    let reparsed: Har = parse_str(json)?
+    assert reparsed == har
+    let summary: HarSummary = zero_alloc_scan(json)?
+    assert summary.post_entry_count == 1u64
+    assert summary.digest == digest_har(har)
+}
+
+test "floating_point_scientific_and_exact_quarter_ms_parsing" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "fp", "version": "1.0" },
+        "entries": [
+          {
+            "startedDateTime": "2026-04-16T00:00:00Z",
+            "time": 1.25e2,
+            "request": { "method": "GET", "url": "https://fp.example.test/1", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "queryString": [], "headersSize": 10, "bodySize": 0 },
+            "response": { "status": 200, "statusText": "OK", "httpVersion": "HTTP/2.0", "cookies": [], "headers": [], "content": { "size": 0 }, "headersSize": 10, "bodySize": 0 },
+            "cache": {},
+            "timings": { "blocked": 2.5e-1, "dns": 1.5E+1, "connect": 3.75, "send": 0.25, "wait": 100.5, "receive": 5.25, "ssl": 1.25 }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    let .Some(e0) = har.log.entries.get_view(0u64) else { assert false }
+    assert e0.time == 125.0
+    assert e0.timings.blocked == .Some(0.25)
+    assert e0.timings.dns == .Some(15.0)
+    assert e0.timings.connect == .Some(3.75)
+    assert e0.timings.send == 0.25
+    assert e0.timings.wait == 100.5
+    assert e0.timings.receive == 5.25
+    assert e0.timings.ssl == .Some(1.25)
+    assert zero_alloc_fold(input)? == digest_har(har)
+}
+
+test "status_1xx_and_other_classification" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "st", "version": "1.0" },
+        "entries": [
+          {
+            "startedDateTime": "2026-04-16T00:00:00Z", "time": 2.0,
+            "request": { "method": "GET", "url": "https://ws.example.test/sock", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "queryString": [], "headersSize": 20, "bodySize": 0 },
+            "response": { "status": 101, "statusText": "Switching Protocols", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "content": { "size": 0 }, "headersSize": 20, "bodySize": 0 },
+            "cache": {}, "timings": { "send": 0.5, "wait": 1.0, "receive": 0.5 }
+          },
+          {
+            "startedDateTime": "2026-04-16T00:00:01Z", "time": 0.0,
+            "request": { "method": "GET", "url": "https://blocked.example.test/ad", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "queryString": [], "headersSize": -1, "bodySize": -1 },
+            "response": { "status": 0, "statusText": "", "httpVersion": "HTTP/1.1", "cookies": [], "headers": [], "content": { "size": 0 }, "headersSize": -1, "bodySize": -1 },
+            "cache": {}, "timings": { "send": 0.0, "wait": 0.0, "receive": 0.0 }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    let wf: WaterfallReport = analyze_waterfall(har)
+    assert wf.status.s1xx == 1u64
+    assert wf.status.other == 1u64
+    let sum: HarSummary = zero_alloc_scan(input)?
+    assert sum.status_other == 2u64
+    assert sum.total_request_bytes == 20i64
+    assert sum.total_response_bytes == 20i64
+}
+
+test "multiple_entries_same_header_names_and_query_params_preserved" {
+    let input: str = """
+    {
+      "log": {
+        "version": "1.2",
+        "creator": { "name": "dup", "version": "1.0" },
+        "entries": [
+          {
+            "startedDateTime": "2026-04-16T00:00:00Z", "time": 4.0,
+            "request": {
+              "method": "GET",
+              "url": "https://api.example.test/multi?tag=a&tag=b",
+              "httpVersion": "HTTP/2.0",
+              "cookies": [],
+              "headers": [
+                { "name": "X-Tag", "value": "first" },
+                { "name": "X-Tag", "value": "second" }
+              ],
+              "queryString": [
+                { "name": "tag", "value": "a" },
+                { "name": "tag", "value": "b" }
+              ],
+              "headersSize": 40, "bodySize": 0
+            },
+            "response": {
+              "status": 200, "statusText": "OK", "httpVersion": "HTTP/2.0",
+              "cookies": [],
+              "headers": [
+                { "name": "Set-Cookie", "value": "a=1" },
+                { "name": "Set-Cookie", "value": "b=2" }
+              ],
+              "content": { "size": 0 },
+              "headersSize": 50, "bodySize": 0
+            },
+            "cache": {}, "timings": { "send": 1.0, "wait": 2.0, "receive": 1.0 }
+          }
+        ]
+      }
+    }
+    """
+    let har: Har = parse_str(input)?
+    assert har.log.entries[0u64].request.headers.len() == 2u64
+    assert har.log.entries[0u64].request.query_string.len() == 2u64
+    assert har.log.entries[0u64].response.headers.len() == 2u64
+    assert har.log.entries[0u64].request.header_value("x-tag") == .Some("first")
+    assert parse_str(to_json(har))? == har
+}
+
+test "cache_state_required_fields_enforced" {
+    let bad_cache: str = r#"{"log":{"version":"1.2","creator":{"name":"c","version":"1"},"entries":[{
+      "startedDateTime":"2026-04-16T00:00:00Z","time":1.0,
+      "request":{"method":"GET","url":"https://e.test","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"queryString":[]},
+      "response":{"status":200,"statusText":"OK","httpVersion":"HTTP/1.1","cookies":[],"headers":[],"content":{"size":0}},
+      "cache":{"beforeRequest":{"lastAccess":"2026-04-16T00:00:00Z","eTag":"\"1\""}},
+      "timings":{"send":0,"wait":1,"receive":0}
+    }]}}"#
+    assert (try parse_str(bad_cache)) is .Err(HarError.MissingRequiredField { .. })
+    assert (try scan_har_summary(bad_cache)) is .Err(HarError.MissingRequiredField { .. })
+}
+
+test "har_limits_strict_preset_values" {
+    let d: HarLimits = HarLimits.default()
+    let s: HarLimits = HarLimits.strict()
+    assert s.max_depth < d.max_depth
+    assert s.max_entries < d.max_entries
+    assert s.max_pages < d.max_pages
+    assert s.max_array_items < d.max_array_items
+    assert s.max_string_bytes < d.max_string_bytes
+}
+
+test "digest_sensitivity_to_single_field_mutations" {
+    let base: Har = parse_str(rich_sample_har_v12())?
+    let d0: u64 = digest_har(base)
+
+    let m1: Har = parse_str(rich_sample_har_v12())?
+    m1.log.entries[0u64].time = 72.75
+    assert digest_har(m1) != d0
+
+    let m2: Har = parse_str(rich_sample_har_v12())?
+    m2.log.entries[0u64].response.status = 202i64
+    assert digest_har(m2) != d0
+
+    let m3: Har = parse_str(rich_sample_har_v12())?
+    m3.log.entries[0u64].timings.wait = 45.5
+    assert digest_har(m3) != d0
+
+    let m4: Har = parse_str(rich_sample_har_v12())?
+    m4.log.creator.version = "4.2.8"
+    assert digest_har(m4) != d0
+}

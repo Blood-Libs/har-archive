@@ -1,0 +1,529 @@
+/// Complete W3C HTTP Archive (HAR v1.2 & draft v1.3) domain model.
+namespace har_archive
+
+/// Supported HAR specification versions.
+@derive(Copy, Eq, std.Hash, Show)
+pub enum HarVersion {
+    V1_2,
+    V1_3,
+}
+
+/// Canonical HAR version string (`"1.2"` or `"1.3"`).
+pub fn HarVersion.as_str(v: HarVersion) -> str {
+    match v {
+        .V1_2 => "1.2",
+        .V1_3 => "1.3",
+    }
+}
+
+/// Compact numeric identifier (`1` for v1.2, `2` for v1.3).
+pub fn HarVersion.code(v: HarVersion) -> u8 {
+    match v {
+        .V1_2 => 1u8,
+        .V1_3 => 2u8,
+    }
+}
+
+/// Parses a HAR version string (`"1.2"` or `"1.3"`).
+pub fn HarVersion.from_str(s: str) -> Option<HarVersion> {
+    if s == "1.2" {
+        .Some(.V1_2)
+    } else if s == "1.3" {
+        .Some(.V1_3)
+    } else {
+        .None
+    }
+}
+
+/// Top-level HAR document wrapper (`{ "log": ... }`).
+@derive(Eq, Show)
+pub struct Har {
+    pub log: Log,
+}
+
+/// Constructs an empty HAR v1.2 document for `creator`.
+pub fn Har.new(move creator: Creator) -> Har {
+    Har { log: Log.new(.V1_2, move creator) }
+}
+
+/// Constructs an empty HAR document with explicit `version` and `creator`.
+pub fn Har.with_version(version: HarVersion, move creator: Creator) -> Har {
+    Har { log: Log.new(version, move creator) }
+}
+
+/// Returns the HAR specification version of `h`.
+pub fn Har.version(h: Har) -> HarVersion {
+    h.log.version
+}
+
+/// Root HAR `log` object.
+@derive(Eq, Show)
+pub struct Log {
+    pub version: HarVersion,
+    pub creator: Creator,
+    pub browser: Option<Creator>,
+    pub pages: Option<Vec<Page>>,
+    pub entries: Vec<Entry>,
+    pub comment: Option<str>,
+}
+
+/// Constructs an empty [[Log]] with `version` and `creator`.
+pub fn Log.new(version: HarVersion, move creator: Creator) -> Log {
+    Log {
+        version,
+        creator,
+        browser: .None,
+        pages: .None,
+        entries: [],
+        comment: .None,
+    }
+}
+
+/// Creator or browser application metadata (`creator` / `browser` objects in HAR 1.2).
+@derive(Eq, Show)
+pub struct Creator {
+    pub name: str,
+    pub version: str,
+    pub comment: Option<str>,
+}
+
+/// Constructs a [[Creator]] (also used for `log.browser`).
+pub fn Creator.new(name: str, version: str) -> Creator {
+    Creator {
+        name: name.clone(),
+        version: version.clone(),
+        comment: .None,
+    }
+}
+
+/// Exported page entry in `log.pages`.
+@derive(Eq, Show)
+pub struct Page {
+    pub started_date_time: str,
+    pub id: str,
+    pub title: str,
+    pub page_timings: PageTimings,
+    pub comment: Option<str>,
+}
+
+/// Constructs a [[Page]] entry.
+pub fn Page.new(id: str, title: str, started_date_time: str, move page_timings: PageTimings) -> Page {
+    Page {
+        started_date_time: started_date_time.clone(),
+        id: id.clone(),
+        title: title.clone(),
+        page_timings,
+        comment: .None,
+    }
+}
+
+/// Timing milestones relative to page load start (`pageTimings`).
+///
+/// Missing fields default to `Some(-1.0)` per W3C HAR 1.2 and `har 0.9.0`;
+/// explicit JSON `null` decodes to `None`.
+@derive(Eq, Show)
+pub struct PageTimings {
+    pub on_content_load: Option<f64>,
+    pub on_load: Option<f64>,
+    pub comment: Option<str>,
+}
+
+/// Default [[PageTimings]] (`onContentLoad = -1.0`, `onLoad = -1.0`).
+pub fn PageTimings.default() -> PageTimings {
+    PageTimings {
+        on_content_load: .Some(-1.0),
+        on_load: .Some(-1.0),
+        comment: .None,
+    }
+}
+
+/// Constructs [[PageTimings]] with explicit optional millisecond values.
+pub fn PageTimings.new(on_content_load: Option<f64>, on_load: Option<f64>) -> PageTimings {
+    PageTimings {
+        on_content_load,
+        on_load,
+        comment: .None,
+    }
+}
+
+/// Single exported HTTP request/response transaction (`log.entries[i]`).
+@derive(Eq, Show)
+pub struct Entry {
+    pub pageref: Option<str>,
+    pub started_date_time: str,
+    pub time: f64,
+    pub request: Request,
+    pub response: Response,
+    pub cache: Cache,
+    pub timings: Timings,
+    pub server_ip_address: Option<str>,
+    pub connection: Option<str>,
+    pub comment: Option<str>,
+}
+
+/// HTTP request details (`entry.request`).
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str,
+    pub url: str,
+    pub http_version: str,
+    pub cookies: Vec<Cookie>,
+    pub headers: Vec<Header>,
+    pub query_string: Vec<QueryString>,
+    pub post_data: Option<PostData>,
+    pub headers_size: i64,
+    pub body_size: i64,
+    pub comment: Option<str>,
+    pub headers_compression: Option<i64>,
+}
+
+/// Constructs a minimal [[Request]] with unknown header/body sizes (`-1`).
+pub fn Request.new(method: str, url: str, http_version: str) -> Request {
+    Request {
+        method: method.clone(),
+        url: url.clone(),
+        http_version: http_version.clone(),
+        cookies: [],
+        headers: [],
+        query_string: [],
+        post_data: .None,
+        headers_size: -1i64,
+        body_size: -1i64,
+        comment: .None,
+        headers_compression: .None,
+    }
+}
+
+/// Case-insensitive ASCII header comparison helper.
+pub fn eq_ascii_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = ab.len()
+    while i < n {
+        let ca: u8 = ab[i]
+        let cb: u8 = bb[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Looks up the first request header matching `name` (ASCII case-insensitive).
+pub fn Request.header_value(req: Request, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < req.headers.len() {
+        let .Some(hdr) = req.headers.get_view(i) else { break }
+        if eq_ascii_ignore_case(hdr.name, name) {
+            return .Some(hdr.value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// HTTP response details (`entry.response`).
+@derive(Eq, Show)
+pub struct Response {
+    pub status: i64,
+    pub status_text: str,
+    pub http_version: str,
+    pub cookies: Vec<Cookie>,
+    pub headers: Vec<Header>,
+    pub content: Content,
+    pub redirect_url: Option<str>,
+    pub headers_size: i64,
+    pub body_size: i64,
+    pub comment: Option<str>,
+    pub headers_compression: Option<i64>,
+}
+
+/// Constructs a [[Response]] with unknown header/body sizes (`-1`).
+pub fn Response.new(status: i64, status_text: str, http_version: str, move content: Content) -> Response {
+    Response {
+        status,
+        status_text: status_text.clone(),
+        http_version: http_version.clone(),
+        cookies: [],
+        headers: [],
+        content,
+        redirect_url: .None,
+        headers_size: -1i64,
+        body_size: -1i64,
+        comment: .None,
+        headers_compression: .None,
+    }
+}
+
+/// Looks up the first response header matching `name` (ASCII case-insensitive).
+pub fn Response.header_value(res: Response, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < res.headers.len() {
+        let .Some(hdr) = res.headers.get_view(i) else { break }
+        if eq_ascii_ignore_case(hdr.name, name) {
+            return .Some(hdr.value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// HTTP header name/value pair.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+    pub comment: Option<str>,
+}
+
+/// Constructs a [[Header]].
+pub fn Header.new(name: str, value: str) -> Header {
+    Header {
+        name: name.clone(),
+        value: value.clone(),
+        comment: .None,
+    }
+}
+
+/// Parsed URL query string parameter (`request.queryString[i]`).
+@derive(Eq, Show)
+pub struct QueryString {
+    pub name: str,
+    pub value: str,
+    pub comment: Option<str>,
+}
+
+/// Constructs a [[QueryString]] parameter.
+pub fn QueryString.new(name: str, value: str) -> QueryString {
+    QueryString {
+        name: name.clone(),
+        value: value.clone(),
+        comment: .None,
+    }
+}
+
+/// HTTP cookie (`request.cookies[i]` or `response.cookies[i]`).
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub path: Option<str>,
+    pub domain: Option<str>,
+    pub expires: Option<str>,
+    pub http_only: Option<bool>,
+    pub secure: Option<bool>,
+    pub comment: Option<str>,
+}
+
+/// Constructs a minimal [[Cookie]].
+pub fn Cookie.new(name: str, value: str) -> Cookie {
+    Cookie {
+        name: name.clone(),
+        value: value.clone(),
+        path: .None,
+        domain: .None,
+        expires: .None,
+        http_only: .None,
+        secure: .None,
+        comment: .None,
+    }
+}
+
+/// Posted HTTP request payload (`request.postData`).
+@derive(Eq, Show)
+pub struct PostData {
+    pub mime_type: str,
+    pub text: Option<str>,
+    pub params: Option<Vec<PostParam>>,
+    pub comment: Option<str>,
+    pub encoding: Option<str>,
+}
+
+/// Constructs [[PostData]] carrying plain or serialized `text`.
+pub fn PostData.with_text(mime_type: str, text: str) -> PostData {
+    PostData {
+        mime_type: mime_type.clone(),
+        text: .Some(text.clone()),
+        params: .None,
+        comment: .None,
+        encoding: .None,
+    }
+}
+
+/// Constructs [[PostData]] carrying form `params`.
+pub fn PostData.with_params(mime_type: str, move params: Vec<PostParam>) -> PostData {
+    PostData {
+        mime_type: mime_type.clone(),
+        text: .None,
+        params: .Some(move params),
+        comment: .None,
+        encoding: .None,
+    }
+}
+
+/// Form parameter inside `postData.params`.
+@derive(Eq, Show)
+pub struct PostParam {
+    pub name: str,
+    pub value: Option<str>,
+    pub file_name: Option<str>,
+    pub content_type: Option<str>,
+    pub comment: Option<str>,
+    pub encoding: Option<str>,
+}
+
+/// Constructs a [[PostParam]].
+pub fn PostParam.new(name: str, move value: Option<str>) -> PostParam {
+    PostParam {
+        name: name.clone(),
+        value,
+        file_name: .None,
+        content_type: .None,
+        comment: .None,
+        encoding: .None,
+    }
+}
+
+/// Response body metadata and optional content (`response.content`).
+@derive(Eq, Show)
+pub struct Content {
+    pub size: i64,
+    pub compression: Option<i64>,
+    pub mime_type: Option<str>,
+    pub text: Option<str>,
+    pub encoding: Option<str>,
+    pub comment: Option<str>,
+}
+
+/// Default empty [[Content]] (`size = -1`).
+pub fn Content.default() -> Content {
+    Content {
+        size: -1i64,
+        compression: .None,
+        mime_type: .None,
+        text: .None,
+        encoding: .None,
+        comment: .None,
+    }
+}
+
+/// Constructs [[Content]] with size, MIME type, and optional body text.
+pub fn Content.new(size: i64, move mime_type: Option<str>, move text: Option<str>) -> Content {
+    Content {
+        size,
+        compression: .None,
+        mime_type,
+        text,
+        encoding: .None,
+        comment: .None,
+    }
+}
+
+/// Browser cache state before and after the request (`entry.cache`).
+@derive(Eq, Show)
+pub struct Cache {
+    pub before_request: Option<CacheState>,
+    pub after_request: Option<CacheState>,
+    pub comment: Option<str>,
+}
+
+/// Empty [[Cache]] object (`{}`).
+pub fn Cache.empty() -> Cache {
+    Cache {
+        before_request: .None,
+        after_request: .None,
+        comment: .None,
+    }
+}
+
+/// Snapshot of a cached resource (`cache.beforeRequest` / `cache.afterRequest`).
+@derive(Eq, Show)
+pub struct CacheState {
+    pub expires: Option<str>,
+    pub last_access: str,
+    pub e_tag: str,
+    pub hit_count: i64,
+    pub comment: Option<str>,
+}
+
+/// Constructs a [[CacheState]].
+pub fn CacheState.new(last_access: str, e_tag: str, hit_count: i64) -> CacheState {
+    CacheState {
+        expires: .None,
+        last_access: last_access.clone(),
+        e_tag: e_tag.clone(),
+        hit_count,
+        comment: .None,
+    }
+}
+
+/// Detailed request/response phase timings in milliseconds (`entry.timings`).
+///
+/// Optional phases (`blocked`, `dns`, `connect`, `ssl`) default to `Some(-1.0)` when
+/// omitted and decode to `None` when explicitly `null`.
+@derive(Eq, Show)
+pub struct Timings {
+    pub blocked: Option<f64>,
+    pub dns: Option<f64>,
+    pub connect: Option<f64>,
+    pub send: f64,
+    pub wait: f64,
+    pub receive: f64,
+    pub ssl: Option<f64>,
+    pub comment: Option<str>,
+}
+
+/// Constructs [[Timings]] with required `send`/`wait`/`receive` phases and optional phases set to `-1.0`.
+pub fn Timings.new(send: f64, wait: f64, receive: f64) -> Timings {
+    Timings {
+        blocked: .Some(-1.0),
+        dns: .Some(-1.0),
+        connect: .Some(-1.0),
+        send,
+        wait,
+        receive,
+        ssl: .Some(-1.0),
+        comment: .None,
+    }
+}
+
+/// Sums active non-negative timing phases (`blocked + dns + connect + send + wait + receive`).
+///
+/// Per W3C HAR 1.2, `ssl` time is already included inside `connect` when `connect >= 0.0`,
+/// so `ssl` is only added if `connect` is absent or negative.
+pub fn Timings.total_active_ms(t: Timings) -> f64 {
+    let total: f64 = 0.0
+    if t.blocked is .Some(v) && v > 0.0 {
+        total = total + v
+    }
+    if t.dns is .Some(v) && v > 0.0 {
+        total = total + v
+    }
+    let has_connect: bool = false
+    if t.connect is .Some(v) && v >= 0.0 {
+        total = total + v
+        has_connect = true
+    }
+    if !has_connect {
+        if t.ssl is .Some(v) && v > 0.0 {
+            total = total + v
+        }
+    }
+    if t.send > 0.0 {
+        total = total + t.send
+    }
+    if t.wait > 0.0 {
+        total = total + t.wait
+    }
+    if t.receive > 0.0 {
+        total = total + t.receive
+    }
+    total
+}

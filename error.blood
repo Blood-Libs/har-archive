@@ -1,0 +1,53 @@
+/// Error types and anti-DoS parsing limits for `har_archive`.
+namespace har_archive
+
+/// Errors returned while parsing or scanning a W3C HTTP Archive (`.har`) JSON document.
+@derive(Eq, Show)
+pub enum HarError {
+    EmptyInput,
+    InvalidUtf8 { offset: u64 },
+    UnexpectedEof { offset: u64 },
+    InvalidJson { offset: u64, expected: str },
+    InvalidEscape { offset: u64 },
+    InvalidNumber { offset: u64 },
+    TrailingData { offset: u64 },
+    DepthLimitExceeded { max_depth: u64, offset: u64 },
+    StringLimitExceeded { max_len: u64, offset: u64 },
+    ArrayLimitExceeded { max_items: u64, offset: u64 },
+    MissingLog,
+    MissingVersion,
+    UnsupportedVersion { found: str, offset: u64 },
+    MissingRequiredField { field: str, offset: u64 },
+}
+
+/// Defensive bounds enforced during direct JSON parsing and zero-allocation streaming scans.
+@derive(Copy, Eq, Show)
+pub struct HarLimits {
+    pub max_depth: u64,
+    pub max_entries: u64,
+    pub max_pages: u64,
+    pub max_array_items: u64,
+    pub max_string_bytes: u64,
+}
+
+/// Default production limits suitable for large browser DevTools captures.
+pub fn HarLimits.default() -> HarLimits {
+    HarLimits {
+        max_depth: 64u64,
+        max_entries: 250000u64,
+        max_pages: 10000u64,
+        max_array_items: 100000u64,
+        max_string_bytes: 67108864u64,
+    }
+}
+
+/// Tight defensive limits for untrusted network-facing ingestion.
+pub fn HarLimits.strict() -> HarLimits {
+    HarLimits {
+        max_depth: 32u64,
+        max_entries: 10000u64,
+        max_pages: 500u64,
+        max_array_items: 4096u64,
+        max_string_bytes: 1048576u64,
+    }
+}

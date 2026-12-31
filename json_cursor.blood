@@ -1,0 +1,759 @@
+/// Zero-allocation, SIMD-accelerated RFC 8259 JSON streaming cursor over `[u8]`.
+///
+/// Designed for direct single-pass deserialization into HAR v1.2 / v1.3 types and
+/// `@budget(max_heap_allocs: 0)` streaming summary & FNV-1a scans without allocating
+/// any intermediate `JsonValue` tree.
+namespace har_archive
+
+/// Byte slice span referencing the raw input buffer (`[start..end)`).
+@derive(Copy, Eq, std.Hash, Show)
+pub struct RawSpan {
+    pub start: u64,
+    pub end: u64,
+    pub has_escapes: bool,
+}
+
+/// Zero-copy span constructor.
+@inline(always)
+pub fn RawSpan.new(start: u64, end: u64, has_escapes: bool) -> RawSpan {
+    RawSpan { start, end, has_escapes }
+}
+
+/// Byte length of the raw span in the JSON source.
+@inline(always)
+pub fn RawSpan.len(s: RawSpan) -> u64 {
+    s.end - s.start
+}
+
+/// Streaming cursor over a UTF-8 JSON byte slice.
+@derive(Copy, Eq, Show)
+pub struct JsonCursor {
+    pub pos: u64,
+    pub end: u64,
+    pub depth: u64,
+    pub max_depth: u64,
+    pub max_string_bytes: u64,
+}
+
+/// Constructs a [[JsonCursor]] over `data` with configured `limits`.
+@inline(always)
+pub fn JsonCursor.new(data: [u8], limits: HarLimits) -> JsonCursor {
+    JsonCursor {
+        pos: 0u64,
+        end: data.len(),
+        depth: 0u64,
+        max_depth: limits.max_depth,
+        max_string_bytes: limits.max_string_bytes,
+    }
+}
+
+/// Validates that `data` is valid UTF-8, returning `HarError.InvalidUtf8` on failure.
+pub fn validate_input_utf8(data: [u8]) fails { HarError } {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { .. } => fail HarError.InvalidUtf8 { offset: 0u64 },
+    }
+}
+
+/// Advances `cur.pos` past RFC 8259 whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`).
+@inline(always)
+pub fn skip_ws(mut cur: JsonCursor, data: [u8]) {
+    let p: u64 = cur.pos
+    let n: u64 = cur.end
+    while p < n {
+        let b: u8 = data[p]
+        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    cur.pos = p
+}
+
+/// Peeks the next non-whitespace byte without consuming it.
+@inline(always)
+pub fn peek_byte(mut cur: JsonCursor, data: [u8]) -> u8 fails { HarError } {
+    skip_ws(mut cur, data)
+    if cur.pos >= cur.end {
+        fail HarError.UnexpectedEof { offset: cur.pos }
+    }
+    data[cur.pos]
+}
+
+/// Expects and consumes a specific ASCII byte after skipping whitespace.
+@inline(always)
+pub fn expect_byte(mut cur: JsonCursor, data: [u8], want: u8, desc: str) fails { HarError } {
+    skip_ws(mut cur, data)
+    if cur.pos >= cur.end {
+        fail HarError.UnexpectedEof { offset: cur.pos }
+    }
+    if data[cur.pos] != want {
+        fail HarError.InvalidJson { offset: cur.pos, expected: desc.clone() }
+    }
+    cur.pos += 1u64
+}
+
+/// Enters an object (`{`) enforcing `max_depth`.
+@inline(always)
+pub fn enter_object(mut cur: JsonCursor, data: [u8]) fails { HarError } {
+    expect_byte(mut cur, data, 123u8, "{")?
+    if cur.depth >= cur.max_depth {
+        fail HarError.DepthLimitExceeded { max_depth: cur.max_depth, offset: cur.pos }
+    }
+    cur.depth += 1u64
+}
+
+/// Leaves an object (`}`), decrementing depth.
+@inline(always)
+pub fn leave_object(mut cur: JsonCursor) {
+    if cur.depth > 0u64 {
+        cur.depth -= 1u64
+    }
+}
+
+/// Enters an array (`[`) enforcing `max_depth`.
+@inline(always)
+pub fn enter_array(mut cur: JsonCursor, data: [u8]) fails { HarError } {
+    expect_byte(mut cur, data, 91u8, "[")?
+    if cur.depth >= cur.max_depth {
+        fail HarError.DepthLimitExceeded { max_depth: cur.max_depth, offset: cur.pos }
+    }
+    cur.depth += 1u64
+}
+
+/// Leaves an array (`]`), decrementing depth.
+@inline(always)
+pub fn leave_array(mut cur: JsonCursor) {
+    if cur.depth > 0u64 {
+        cur.depth -= 1u64
+    }
+}
+
+/// Returns `false` and consumes `}` at end of an object; returns `true` if another member
+/// follows (consuming `,` when `first == false`).
+@inline(always)
+pub fn object_next(mut cur: JsonCursor, data: [u8], first: bool) -> bool fails { HarError } {
+    skip_ws(mut cur, data)
+    if cur.pos >= cur.end {
+        fail HarError.UnexpectedEof { offset: cur.pos }
+    }
+    let b: u8 = data[cur.pos]
+    if b == 125u8 {
+        cur.pos += 1u64
+        leave_object(mut cur)
+        return false
+    }
+    if !first {
+        if b != 44u8 {
+            fail HarError.InvalidJson { offset: cur.pos, expected: ", or }" }
+        }
+        cur.pos += 1u64
+        skip_ws(mut cur, data)
+        if cur.pos >= cur.end {
+            fail HarError.UnexpectedEof { offset: cur.pos }
+        }
+    }
+    true
+}
+
+/// Returns `false` and consumes `]` at end of an array; returns `true` and prepares the next
+/// element (consuming `,` when `first == false`).
+@inline(always)
+pub fn array_next(mut cur: JsonCursor, data: [u8], first: bool) -> bool fails { HarError } {
+    skip_ws(mut cur, data)
+    if cur.pos >= cur.end {
+        fail HarError.UnexpectedEof { offset: cur.pos }
+    }
+    let b: u8 = data[cur.pos]
+    if b == 93u8 {
+        cur.pos += 1u64
+        leave_array(mut cur)
+        return false
+    }
+    if !first {
+        if b != 44u8 {
+            fail HarError.InvalidJson { offset: cur.pos, expected: ", or ]" }
+        }
+        cur.pos += 1u64
+        skip_ws(mut cur, data)
+        if cur.pos >= cur.end {
+            fail HarError.UnexpectedEof { offset: cur.pos }
+        }
+    }
+    true
+}
+
+/// Decodes one ASCII hex digit into `0..15`, or `255` if invalid.
+@inline(always)
+pub fn hex_nibble(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else {
+        255u8
+    }
+}
+
+/// Parses 4 hex digits at `data[pos..pos+4]` into a `u16`.
+@inline(always)
+priv fn parse_hex4(data: [u8], pos: u64, end: u64) -> u16 fails { HarError } {
+    if pos + 4u64 > end {
+        fail HarError.InvalidEscape { offset: pos }
+    }
+    let d0: u8 = hex_nibble(data[pos])
+    let d1: u8 = hex_nibble(data[pos + 1u64])
+    let d2: u8 = hex_nibble(data[pos + 2u64])
+    let d3: u8 = hex_nibble(data[pos + 3u64])
+    if (d0 | d1 | d2 | d3) == 255u8 {
+        fail HarError.InvalidEscape { offset: pos }
+    }
+    (d0.to_u16() << 12u16) | (d1.to_u16() << 8u16) | (d2.to_u16() << 4u16) | d3.to_u16()
+}
+
+/// Returns `.Some(offset)` of the first ASCII control byte (`< 0x20`) in `data[from..to]`,
+/// or `.None` if every byte is `>= 0x20`. Scans 8 bytes at a time via SWAR.
+@inline(always)
+@overflow(wrap)
+priv fn find_ctrl_byte(data: [u8], from: u64, to: u64) -> Option<u64> {
+    let k: u64 = from
+    while k + 8u64 <= to {
+        let w: u64 = std.bytes.load_u64_le(data, k)
+        let hi: u64 = w & 0xE0E0_E0E0_E0E0_E0E0u64
+        if (((hi - 0x0101_0101_0101_0101u64) & ~hi) & 0x8080_8080_8080_8080u64) != 0u64 {
+            let j: u64 = k
+            while j < k + 8u64 {
+                if data[j] < 32u8 {
+                    return .Some(j)
+                }
+                j += 1u64
+            }
+        }
+        k += 8u64
+    }
+    while k < to {
+        if data[k] < 32u8 {
+            return .Some(k)
+        }
+        k += 1u64
+    }
+    .None
+}
+
+/// Scans an RFC 8259 JSON string using SIMD byte search (`std.bytes.find_byte2`), validating
+/// control-character prohibitions, escape sequences, and UTF-16 surrogate pairs,
+/// with **0 heap allocations**.
+pub fn scan_string_span(mut cur: JsonCursor, data: [u8]) -> RawSpan fails { HarError } {
+    skip_ws(mut cur, data)
+    if cur.pos >= cur.end {
+        fail HarError.UnexpectedEof { offset: cur.pos }
+    }
+    if data[cur.pos] != 34u8 {
+        fail HarError.InvalidJson { offset: cur.pos, expected: "string" }
+    }
+    let start: u64 = cur.pos + 1u64
+    let p: u64 = start
+    let n: u64 = cur.end
+    let has_escapes: bool = false
+
+    loop {
+        let stop: u64 = std.bytes.find_byte2(data, p, n, 34u8, 92u8)
+        if find_ctrl_byte(data, p, stop) is .Some(ctrl_off) {
+            fail HarError.InvalidEscape { offset: ctrl_off }
+        }
+        if stop >= n {
+            fail HarError.UnexpectedEof { offset: n }
+        }
+        let b: u8 = data[stop]
+        if b == 34u8 {
+            let slen: u64 = stop - start
+            if slen > cur.max_string_bytes {
+                fail HarError.StringLimitExceeded { max_len: cur.max_string_bytes, offset: start }
+            }
+            cur.pos = stop + 1u64
+            return RawSpan.new(start, stop, has_escapes)
+        }
+        has_escapes = true
+        if stop + 1u64 >= n {
+            fail HarError.UnexpectedEof { offset: n }
+        }
+        let esc: u8 = data[stop + 1u64]
+        if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8
+            || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8 {
+            p = stop + 2u64
+        } else if esc == 117u8 {
+            let code: u16 = parse_hex4(data, stop + 2u64, n)?
+            if code >= 0xD800u16 && code <= 0xDBFFu16 {
+                if stop + 12u64 > n || data[stop + 6u64] != 92u8 || data[stop + 7u64] != 117u8 {
+                    fail HarError.InvalidEscape { offset: stop }
+                }
+                let lo: u16 = parse_hex4(data, stop + 8u64, n)?
+                if lo < 0xDC00u16 || lo > 0xDFFFu16 {
+                    fail HarError.InvalidEscape { offset: stop + 6u64 }
+                }
+                p = stop + 12u64
+            } else if code >= 0xDC00u16 && code <= 0xDFFFu16 {
+                fail HarError.InvalidEscape { offset: stop }
+            } else {
+                p = stop + 6u64
+            }
+        } else {
+            fail HarError.InvalidEscape { offset: stop }
+        }
+    }
+}
+
+/// Encodes a validated Unicode scalar value (`0..=0x10FFFF`, non-surrogate) as UTF-8 into `out`.
+pub fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Materializes a scanned [[RawSpan]] into an owned `str`, avoiding intermediate buffers
+/// on the common unescaped fast path.
+pub fn decode_string_span(data: [u8], span: RawSpan) -> str fails { HarError } {
+    if !span.has_escapes {
+        return std.text.from_utf8_slice(data[span.start..span.end]) catch {
+            std.Malformed { .. } => fail HarError.InvalidUtf8 { offset: span.start },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(span.len())
+    let p: u64 = span.start
+    let end: u64 = span.end
+    while p < end {
+        let stop: u64 = std.bytes.find_byte2(data, p, end, 92u8, 92u8)
+        if stop > p {
+            out.push_bytes(data[p..stop])
+        }
+        if stop >= end {
+            break
+        }
+        let esc: u8 = data[stop + 1u64]
+        if esc == 34u8 {
+            out.push_byte(34u8)
+            p = stop + 2u64
+        } else if esc == 92u8 {
+            out.push_byte(92u8)
+            p = stop + 2u64
+        } else if esc == 47u8 {
+            out.push_byte(47u8)
+            p = stop + 2u64
+        } else if esc == 98u8 {
+            out.push_byte(8u8)
+            p = stop + 2u64
+        } else if esc == 102u8 {
+            out.push_byte(12u8)
+            p = stop + 2u64
+        } else if esc == 110u8 {
+            out.push_byte(10u8)
+            p = stop + 2u64
+        } else if esc == 114u8 {
+            out.push_byte(13u8)
+            p = stop + 2u64
+        } else if esc == 116u8 {
+            out.push_byte(9u8)
+            p = stop + 2u64
+        } else {
+            let hi: u16 = parse_hex4(data, stop + 2u64, end)?
+            if hi >= 0xD800u16 && hi <= 0xDBFFu16 {
+                let lo: u16 = parse_hex4(data, stop + 8u64, end)?
+                let cp: u32 = 0x10000u32 + (((hi - 0xD800u16).to_u32()) << 10u32) + (lo - 0xDC00u16).to_u32()
+                push_utf8_scalar(mut out, cp)
+                p = stop + 12u64
+            } else {
+                push_utf8_scalar(mut out, hi.to_u32())
+                p = stop + 6u64
+            }
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail HarError.InvalidUtf8 { offset: span.start },
+    }
+}
+
+/// Scans and decodes a JSON string into an owned `str`.
+@inline(always)
+pub fn read_string(mut cur: JsonCursor, data: [u8]) -> str fails { HarError } {
+    let sp: RawSpan = scan_string_span(mut cur, data)?
+    decode_string_span(data, sp)?
+}
+
+/// Reads an object key `"key" :` and returns its [[RawSpan]] without allocating.
+@inline(always)
+pub fn read_key_span(mut cur: JsonCursor, data: [u8]) -> RawSpan fails { HarError } {
+    let sp: RawSpan = scan_string_span(mut cur, data)?
+    expect_byte(mut cur, data, 58u8, ":")?
+    sp
+}
+
+/// Compares a raw JSON span (with optional JSON escapes) against an ASCII literal `lit`
+/// with **0 heap allocations**.
+pub fn span_eq_ascii(data: [u8], span: RawSpan, lit: str) -> bool {
+    let lb: [u8] = lit
+    let llen: u64 = lb.len()
+    if !span.has_escapes {
+        if span.end - span.start != llen {
+            return false
+        }
+        let i: u64 = 0u64
+        let s: u64 = span.start
+        while i < llen {
+            if data[s + i] != lb[i] {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    let p: u64 = span.start
+    let end: u64 = span.end
+    let li: u64 = 0u64
+    while p < end {
+        let ch: u32 = if data[p] == 92u8 {
+            let esc: u8 = data[p + 1u64]
+            if esc == 34u8 {
+                p += 2u64
+                34u32
+            } else if esc == 92u8 {
+                p += 2u64
+                92u32
+            } else if esc == 47u8 {
+                p += 2u64
+                47u32
+            } else if esc == 98u8 {
+                p += 2u64
+                8u32
+            } else if esc == 102u8 {
+                p += 2u64
+                12u32
+            } else if esc == 110u8 {
+                p += 2u64
+                10u32
+            } else if esc == 114u8 {
+                p += 2u64
+                13u32
+            } else if esc == 116u8 {
+                p += 2u64
+                9u32
+            } else {
+                let d0: u32 = hex_nibble(data[p + 2u64]).to_u32()
+                let d1: u32 = hex_nibble(data[p + 3u64]).to_u32()
+                let d2: u32 = hex_nibble(data[p + 4u64]).to_u32()
+                let d3: u32 = hex_nibble(data[p + 5u64]).to_u32()
+                let code: u32 = (d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    return false
+                }
+                p += 6u64
+                code
+            }
+        } else {
+            let b: u8 = data[p]
+            p += 1u64
+            b.to_u32()
+        }
+        if li >= llen || ch > 127u32 || ch.to_u8() != lb[li] {
+            return false
+        }
+        li += 1u64
+    }
+    li == llen
+}
+
+/// Folds the decoded UTF-8 bytes of `span` into an FNV-1a 64-bit hash with **0 heap allocations**.
+/// Returns `(hash_after_bytes, decoded_byte_len)`.
+@overflow(wrap)
+pub fn fold_span_fnv1a(h0: u64, data: [u8], span: RawSpan) -> (u64, u64) {
+    let prime: u64 = 0x0100_0000_01b3u64
+    let h: u64 = h0
+    if !span.has_escapes {
+        let i: u64 = span.start
+        let end: u64 = span.end
+        while i < end {
+            h = (h ^ data[i].to_u64()) * prime
+            i += 1u64
+        }
+        return (h, end - span.start)
+    }
+    let p: u64 = span.start
+    let end: u64 = span.end
+    let out_len: u64 = 0u64
+    while p < end {
+        let b: u8 = data[p]
+        if b != 92u8 {
+            h = (h ^ b.to_u64()) * prime
+            out_len += 1u64
+            p += 1u64
+        } else {
+            let esc: u8 = data[p + 1u64]
+            if esc == 34u8 {
+                h = (h ^ 34u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else if esc == 92u8 {
+                h = (h ^ 92u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else if esc == 47u8 {
+                h = (h ^ 47u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else if esc == 98u8 {
+                h = (h ^ 8u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else if esc == 102u8 {
+                h = (h ^ 12u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else if esc == 110u8 {
+                h = (h ^ 10u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else if esc == 114u8 {
+                h = (h ^ 13u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else if esc == 116u8 {
+                h = (h ^ 9u64) * prime
+                out_len += 1u64
+                p += 2u64
+            } else {
+                let hi: u32 = ((hex_nibble(data[p + 2u64]).to_u32()) << 12u32)
+                    | ((hex_nibble(data[p + 3u64]).to_u32()) << 8u32)
+                    | ((hex_nibble(data[p + 4u64]).to_u32()) << 4u32)
+                    | hex_nibble(data[p + 5u64]).to_u32()
+                let cp: u32 = if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    let lo: u32 = ((hex_nibble(data[p + 8u64]).to_u32()) << 12u32)
+                        | ((hex_nibble(data[p + 9u64]).to_u32()) << 8u32)
+                        | ((hex_nibble(data[p + 10u64]).to_u32()) << 4u32)
+                        | hex_nibble(data[p + 11u64]).to_u32()
+                    p += 12u64
+                    0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                } else {
+                    p += 6u64
+                    hi
+                }
+                if cp <= 0x7Fu32 {
+                    h = (h ^ cp.to_u64()) * prime
+                    out_len += 1u64
+                } else if cp <= 0x7FFu32 {
+                    h = (h ^ (0xC0u32 | (cp >> 6u32)).to_u64()) * prime
+                    h = (h ^ (0x80u32 | (cp & 0x3Fu32)).to_u64()) * prime
+                    out_len += 2u64
+                } else if cp <= 0xFFFFu32 {
+                    h = (h ^ (0xE0u32 | (cp >> 12u32)).to_u64()) * prime
+                    h = (h ^ (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u64()) * prime
+                    h = (h ^ (0x80u32 | (cp & 0x3Fu32)).to_u64()) * prime
+                    out_len += 3u64
+                } else {
+                    h = (h ^ (0xF0u32 | (cp >> 18u32)).to_u64()) * prime
+                    h = (h ^ (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u64()) * prime
+                    h = (h ^ (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u64()) * prime
+                    h = (h ^ (0x80u32 | (cp & 0x3Fu32)).to_u64()) * prime
+                    out_len += 4u64
+                }
+            }
+        }
+    }
+    (h, out_len)
+}
+
+/// Computes length-terminated FNV-1a 64-bit hash of the decoded UTF-8 bytes of `span`
+/// with **0 heap allocations**.
+@inline(always)
+@overflow(wrap)
+pub fn hash_span_fnv1a(data: [u8], span: RawSpan) -> u64 {
+    let offset: u64 = 0xcbf2_9ce4_8422_2325u64
+    let prime: u64 = 0x0100_0000_01b3u64
+    let (h, n) = fold_span_fnv1a(offset, data, span)
+    (h ^ n) * prime
+}
+
+/// Scans an RFC 8259 JSON number and returns its raw byte span with **0 heap allocations**.
+pub fn scan_number_span(mut cur: JsonCursor, data: [u8]) -> RawSpan fails { HarError } {
+    skip_ws(mut cur, data)
+    let start: u64 = cur.pos
+    let p: u64 = start
+    let n: u64 = cur.end
+    if p >= n {
+        fail HarError.UnexpectedEof { offset: p }
+    }
+    if data[p] == 45u8 {
+        p += 1u64
+        if p >= n {
+            fail HarError.InvalidNumber { offset: start }
+        }
+    }
+    if data[p] == 48u8 {
+        p += 1u64
+        if p < n && data[p] >= 48u8 && data[p] <= 57u8 {
+            fail HarError.InvalidNumber { offset: start }
+        }
+    } else if data[p] >= 49u8 && data[p] <= 57u8 {
+        p += 1u64
+        while p < n && data[p] >= 48u8 && data[p] <= 57u8 {
+            p += 1u64
+        }
+    } else {
+        fail HarError.InvalidNumber { offset: start }
+    }
+    if p < n && data[p] == 46u8 {
+        p += 1u64
+        if p >= n || data[p] < 48u8 || data[p] > 57u8 {
+            fail HarError.InvalidNumber { offset: start }
+        }
+        while p < n && data[p] >= 48u8 && data[p] <= 57u8 {
+            p += 1u64
+        }
+    }
+    if p < n && (data[p] == 101u8 || data[p] == 69u8) {
+        p += 1u64
+        if p < n && (data[p] == 43u8 || data[p] == 45u8) {
+            p += 1u64
+        }
+        if p >= n || data[p] < 48u8 || data[p] > 57u8 {
+            fail HarError.InvalidNumber { offset: start }
+        }
+        while p < n && data[p] >= 48u8 && data[p] <= 57u8 {
+            p += 1u64
+        }
+    }
+    cur.pos = p
+    RawSpan.new(start, p, false)
+}
+
+/// Reads a signed 64-bit JSON integer (no fractional or exponent part) with **0 heap allocations**.
+pub fn read_i64(mut cur: JsonCursor, data: [u8]) -> i64 fails { HarError } {
+    let sp: RawSpan = scan_number_span(mut cur, data)?
+    let p: u64 = sp.start
+    let end: u64 = sp.end
+    let neg: bool = false
+    if data[p] == 45u8 {
+        neg = true
+        p += 1u64
+    }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    while p < end {
+        let b: u8 = data[p]
+        if b < 48u8 || b > 57u8 {
+            fail HarError.InvalidNumber { offset: sp.start }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 {
+            fail HarError.InvalidNumber { offset: sp.start }
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return std.i64.MIN
+        }
+        0i64 - acc.to_i64()
+    } else {
+        acc.to_i64()
+    }
+}
+
+/// Reads an RFC 8259 JSON finite IEEE-754 `f64` with **0 heap allocations**.
+pub fn read_f64(mut cur: JsonCursor, data: [u8]) -> f64 fails { HarError } {
+    let sp: RawSpan = scan_number_span(mut cur, data)?
+    let val: f64 = std.num.parse_f64_bytes(data[sp.start..sp.end]) catch {
+        std.Malformed { .. } => fail HarError.InvalidNumber { offset: sp.start },
+    }
+    if !std.f64.is_finite(val) {
+        fail HarError.InvalidNumber { offset: sp.start }
+    }
+    val
+}
+
+/// Reads a JSON boolean literal (`true` or `false`).
+pub fn read_bool(mut cur: JsonCursor, data: [u8]) -> bool fails { HarError } {
+    skip_ws(mut cur, data)
+    let p: u64 = cur.pos
+    let n: u64 = cur.end
+    if p + 4u64 <= n && data[p] == 116u8 && data[p + 1u64] == 114u8
+        && data[p + 2u64] == 117u8 && data[p + 3u64] == 101u8 {
+        cur.pos = p + 4u64
+        return true
+    }
+    if p + 5u64 <= n && data[p] == 102u8 && data[p + 1u64] == 97u8
+        && data[p + 2u64] == 108u8 && data[p + 3u64] == 115u8 && data[p + 4u64] == 101u8 {
+        cur.pos = p + 5u64
+        return false
+    }
+    fail HarError.InvalidJson { offset: p, expected: "boolean" }
+}
+
+/// Consumes a JSON `null` literal.
+pub fn consume_null(mut cur: JsonCursor, data: [u8]) fails { HarError } {
+    skip_ws(mut cur, data)
+    let p: u64 = cur.pos
+    let n: u64 = cur.end
+    if p + 4u64 <= n && data[p] == 110u8 && data[p + 1u64] == 117u8
+        && data[p + 2u64] == 108u8 && data[p + 3u64] == 108u8 {
+        cur.pos = p + 4u64
+        return
+    }
+    fail HarError.InvalidJson { offset: p, expected: "null" }
+}
+
+/// Returns `true` and consumes `null` if the next JSON token is `null`.
+@inline(always)
+pub fn try_consume_null(mut cur: JsonCursor, data: [u8]) -> bool fails { HarError } {
+    let b: u8 = peek_byte(mut cur, data)?
+    if b == 110u8 {
+        consume_null(mut cur, data)?
+        return true
+    }
+    false
+}
+
+/// Strictly validates and skips any arbitrary RFC 8259 JSON value with **0 heap allocations**
+/// and bounded recursion (`cur.max_depth`).
+pub fn skip_value(mut cur: JsonCursor, data: [u8]) fails { HarError } {
+    let b: u8 = peek_byte(mut cur, data)?
+    if b == 34u8 {
+        let _ = scan_string_span(mut cur, data)?
+    } else if b == 123u8 {
+        enter_object(mut cur, data)?
+        let first: bool = true
+        while object_next(mut cur, data, first)? {
+            first = false
+            let _ = read_key_span(mut cur, data)?
+            skip_value(mut cur, data)?
+        }
+    } else if b == 91u8 {
+        enter_array(mut cur, data)?
+        let first: bool = true
+        while array_next(mut cur, data, first)? {
+            first = false
+            skip_value(mut cur, data)?
+        }
+    } else if b == 116u8 || b == 102u8 {
+        let _ = read_bool(mut cur, data)?
+    } else if b == 110u8 {
+        consume_null(mut cur, data)?
+    } else if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        let _ = scan_number_span(mut cur, data)?
+    } else {
+        fail HarError.InvalidJson { offset: cur.pos, expected: "JSON value" }
+    }
+}

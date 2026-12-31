@@ -1,0 +1,11 @@
+/// Pure Blood W3C HTTP Archive (HAR v1.2 / v1.3) direct streaming JSON parser,
+/// zero-allocation summary & FNV-1a stream scanner, waterfall & latency analyzer,
+/// semantic validator, and canonical lossless JSON writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "har_archive"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
